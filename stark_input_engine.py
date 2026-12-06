@@ -293,14 +293,16 @@ class StarkClickOverlayHUD:
 
 
 # ==============================================================================
-# 2. MOTOR DE MOVIMIENTO HUMANO 200 FPS (BÉZIER + WINDMOUSE + MINIMUM-JERK)
+# 2. MOTOR DE MOVIMIENTO HUMANO 220 FPS (CURVAS PRONUNCIADAS + EASE-OUT BALÍSTICO)
 # ==============================================================================
 class HumanMotionEngine:
     """
-    Genera y ejecuta movimientos de cursor indistinguibles de una mano humana experta:
-    - Duración adaptativa mediante Ley de Fitts (movimientos cortos rápidos, largos suaves).
-    - Arco curvo Bézier cúbico + componente suave WindMouse amortiguada al acercarse al botón.
-    - Perfil cinemático Minimum-Jerk (s(t) = 10t³ - 15t⁴ + 6t⁵): aceleración progresiva y frenado milimétrico.
+    Genera y ejecuta movimientos de cursor orgánicos y expresivos:
+    - Duración adaptativa mediante Ley de Fitts calibrada.
+    - Curvas pronunciadas (arcos amplios en C y curvas dinámicas en S con inflexión suave)
+      que respetan los bordes del monitor y convergen con precisión exacta en el punto B.
+    - Perfil cinemático Balístico Ease-Out (s(t) = 1 - (1 - t)^4): desplazamiento rápido al
+      salir del punto A y desaceleración suave, progresiva y lenta al aproximarse al punto B.
     - Actualización nativa Win32 cada ~4.5 ms (~220 Hz) sin pausas de PyAutoGUI.
     """
 
@@ -328,23 +330,46 @@ class HumanMotionEngine:
             pyautogui.moveTo(int(x), int(y), _pause=False)
 
     @staticmethod
+    def _get_virtual_screen_bounds() -> Tuple[int, int, int, int]:
+        if os.name == "nt":
+            try:
+                vx = int(_user32.GetSystemMetrics(76))
+                vy = int(_user32.GetSystemMetrics(77))
+                vw = int(_user32.GetSystemMetrics(78))
+                vh = int(_user32.GetSystemMetrics(79))
+                if vw > 0 and vh > 0:
+                    return vx, vy, vx + vw - 1, vy + vh - 1
+            except Exception:
+                pass
+        return 0, 0, 1919, 1079
+
+    @staticmethod
     def compute_fitts_duration(dist_px: float, target_width: float = 34.0, fast_mode: bool = False) -> float:
-        """Ley de Fitts calibrada para agilidad humana fluida."""
+        """Ley de Fitts calibrada para apreciar el arranque rápido y el frenado suave en el destino."""
         if dist_px <= 3.0:
-            return 0.025
+            return 0.030
         # ID = log2(1 + D / W)
         index_of_difficulty = math.log2(1.0 + dist_px / max(12.0, target_width))
         if fast_mode:
-            dur = 0.065 + 0.052 * index_of_difficulty
-            return max(0.075, min(0.34, dur))
-        dur = 0.085 + 0.065 * index_of_difficulty
-        return max(0.095, min(0.45, dur))
+            dur = 0.145 + 0.058 * index_of_difficulty
+            return max(0.175, min(0.48, dur))
+        dur = 0.205 + 0.078 * index_of_difficulty
+        return max(0.24, min(0.64, dur))
+
+    @staticmethod
+    def ballistic_ease_out(t: float) -> float:
+        """
+        Perfil asimétrico rápido-al-inicio / lento-al-llegar (Ease-Out Cuártico):
+        - En el primer 35% del tiempo recorre ~82% de la distancia (impulso inicial veloz).
+        - En el 65% restante frena gradualmente hasta posarse con velocidad ~0 en el punto B.
+        """
+        t = max(0.0, min(1.0, t))
+        return 1.0 - ((1.0 - t) ** 4.0)
 
     @staticmethod
     def minimum_jerk(t: float) -> float:
-        """Polinomio neurofisiológico de mínimo tirón (Flash & Hogan, 1985)."""
-        t = max(0.0, min(1.0, t))
-        return t * t * t * (10.0 + t * (-15.0 + 6.0 * t))
+        """Alias de compatibilidad que delega al perfil cinemático activo."""
+        return HumanMotionEngine.ballistic_ease_out(t)
 
     @classmethod
     def generate_trajectory(
@@ -357,8 +382,9 @@ class HumanMotionEngine:
         seed: Optional[int] = None,
     ) -> List[Tuple[int, int]]:
         """
-        Construye los puntos (x, y) a lo largo de una curva de Bézier cúbica suave
-        combinada con micro-fluctuación WindMouse que converge exactamente en (x1, y1).
+        Construye los puntos (x, y) a lo largo de curvas Bézier pronunciadas (arcos amplios en C
+        o curvas fluidas en S con armónico secundario) evaluadas con progreso Balístico Ease-Out,
+        saliendo rápido de (x0, y0) y frenando suavemente hasta converger exactamente en (x1, y1).
         """
         dx = float(x1 - x0)
         dy = float(y1 - y0)
@@ -368,53 +394,72 @@ class HumanMotionEngine:
 
         rng = random.Random(seed)
         ux, uy = dx / dist, dy / dist
-        # Vector perpendicular para el arco natural de muñeca
+        # Vector perpendicular unitario para curvar la trayectoria
         px, py = -uy, ux
 
-        # Amplitud sutil del arco (3.5% a 7.5% de la distancia, tope 46 px para verse elegante y certero)
-        arc_sign = rng.choice((-1.0, 1.0))
-        arc_mag = min(46.0, max(2.5, dist * rng.uniform(0.035, 0.075))) * arc_sign
+        # Amplitud real garantizada de la curva en píxeles (20% a 30% de la distancia, hasta 155 px)
+        raw_amp = max(min(dist * 0.34, 24.0), dist * rng.uniform(0.20, 0.30))
+        arc_amp = min(155.0, raw_amp)
 
-        c1x = x0 + dx * rng.uniform(0.24, 0.34) + px * arc_mag * rng.uniform(0.75, 1.05)
-        c1y = y0 + dy * rng.uniform(0.24, 0.34) + py * arc_mag * rng.uniform(0.75, 1.05)
+        # Elegir orientación principal respetando los bordes de la pantalla
+        sx_min, sy_min, sx_max, sy_max = cls._get_virtual_screen_bounds()
+        mid_x = x0 + dx * 0.40
+        mid_y = y0 + dy * 0.40
+        margin = 24.0
+        pos_ok = (sx_min + margin <= mid_x + px * arc_amp <= sx_max - margin) and (
+            sy_min + margin <= mid_y + py * arc_amp <= sy_max - margin
+        )
+        neg_ok = (sx_min + margin <= mid_x - px * arc_amp <= sx_max - margin) and (
+            sy_min + margin <= mid_y - py * arc_amp <= sy_max - margin
+        )
+        if pos_ok and not neg_ok:
+            arc_sign = 1.0
+        elif neg_ok and not pos_ok:
+            arc_sign = -1.0
+        else:
+            arc_sign = rng.choice((-1.0, 1.0))
 
-        # Ligero sobre-impulso/asentamiento lateral mínimo en el segundo punto de control
-        c2_lat = arc_mag * rng.uniform(0.15, 0.45)
-        c2x = x0 + dx * rng.uniform(0.68, 0.80) + px * c2_lat
-        c2y = y0 + dy * rng.uniform(0.68, 0.80) + py * c2_lat
+        # Alternar entre curva en S pronunciada (dos curvas fluidas de A a B) y arco envolvente amplio
+        use_s_curve = (dist >= 110.0) and (rng.random() < 0.65)
+        if use_s_curve and not (pos_ok and neg_ok):
+            use_s_curve = False
 
-        # Componente WindMouse amortiguada (ornstein-uhlenbeck lateral leve)
+        secondary_ripple = arc_amp * rng.uniform(0.16, 0.26) * rng.choice((-1.0, 1.0))
+        s_skew = rng.uniform(0.80, 0.92)
         wind_x = 0.0
         wind_y = 0.0
-        wind_scale = min(3.2, dist * 0.004)
+        wind_scale = min(4.0, dist * 0.005)
 
         points: List[Tuple[int, int]] = []
         for i in range(1, num_steps + 1):
             tau = i / float(num_steps)
-            s = cls.minimum_jerk(tau)
+            # Avance longitudinal Ease-Out: rápido al salir de A, lento y sedoso al llegar a B
+            s = cls.ballistic_ease_out(tau)
             inv = 1.0 - s
 
-            # Punto base en curva de Bézier cúbica evaluada con progreso Minimum-Jerk
-            bx = (
-                (inv ** 3) * x0
-                + 3.0 * (inv ** 2) * s * c1x
-                + 3.0 * inv * (s ** 2) * c2x
-                + (s ** 3) * x1
-            )
-            by = (
-                (inv ** 3) * y0
-                + 3.0 * (inv ** 2) * s * c1y
-                + 3.0 * inv * (s ** 2) * c2y
-                + (s ** 3) * y1
-            )
+            base_x = x0 + dx * s
+            base_y = y0 + dy * s
 
-            # Amortiguación total en el tramo final para precisión 100% exacta en el píxel objetivo
-            damping = math.sin(math.pi * s) ** 1.6
-            wind_x = wind_x * 0.82 + rng.uniform(-1.0, 1.0) * wind_scale * 0.25
-            wind_y = wind_y * 0.82 + rng.uniform(-1.0, 1.0) * wind_scale * 0.25
+            if use_s_curve:
+                # Curva en S pronunciada sin cancelación: primera curva amplia (+arc_amp) y contra-curva suave
+                phase = s ** s_skew
+                lat = arc_sign * arc_amp * math.sin(2.0 * math.pi * phase) * (0.78 + 0.35 * (1.0 - phase))
+                lat *= math.sin(math.pi * s) ** 0.32
+            else:
+                # Arco amplio pronunciado + ondulación secundaria orgánica
+                lat = (
+                    arc_sign * arc_amp * (math.sin(math.pi * (s ** s_skew)) ** 0.88)
+                    + secondary_ripple * math.sin(2.0 * math.pi * s) * inv
+                )
 
-            fx = int(round(bx + wind_x * damping))
-            fy = int(round(by + wind_y * damping))
+            damping = (math.sin(math.pi * s) ** 1.35) * inv
+            wind_x = wind_x * 0.84 + rng.uniform(-1.0, 1.0) * wind_scale * 0.25
+            wind_y = wind_y * 0.84 + rng.uniform(-1.0, 1.0) * wind_scale * 0.25
+
+            fx = int(round(base_x + px * lat + wind_x * damping))
+            fy = int(round(base_y + py * lat + wind_y * damping))
+            fx = max(sx_min, min(sx_max, fx))
+            fy = max(sy_min, min(sy_max, fy))
             points.append((fx, fy))
 
         points[-1] = (int(x1), int(y1))

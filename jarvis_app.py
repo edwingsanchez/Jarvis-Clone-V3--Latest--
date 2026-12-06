@@ -22,6 +22,7 @@ from computer_controller import ComputerAgent
 from memory_scheduler import UserMemoryStore, ScheduleManager, ConversationHistoryStore, ProtocolManager
 from cad_generator import CADGeneratorEngine
 from armor_controller import RealtimeHardwareController
+from payment_vault import StarkPaymentVault, PurchaseSpecificityAnalyzer
 
 try:
     if hasattr(sys.stdout, "reconfigure"):
@@ -129,6 +130,8 @@ class MarkdownBubbleText(tk.Text):
         self._render_markdown()
         self._recompute_geometry()
 
+        # Re-sincronizar líneas reales en cuanto Tk asigne ancho real en pantalla (>30 px)
+        self.bind("<Configure>", self._on_self_configure)
         # Forward mouse wheel scrolling smoothly to the parent CTkScrollableFrame canvas
         self.bind("<MouseWheel>", self._on_mousewheel)
         if on_double_click is not None:
@@ -377,38 +380,76 @@ class MarkdownBubbleText(tk.Text):
 
     def _recompute_geometry(self):
         wrap_px_scaled = max(140, int(round(self._wrap_px * self._scale)))
-        char_px = max(5, self._font_normal.measure("n"))
+        # Tkinter Text(width=N) mide exactamente múltiplos del ancho del carácter '0' de su fuente base
+        zero_px = max(4, self._font_normal.measure("0"))
+        pad_px = max(10, int(round(12 * self._scale)))
 
-        longest_px = 30
+        longest_px = 0
         for ln in self._logical_lines:
             w = self._font_bold.measure(ln)
             if w > longest_px:
                 longest_px = w
 
-        # Hug short messages tightly while capping wide paragraphs at wrap_px_scaled
-        target_px = min(max(longest_px + int(14 * self._scale), char_px * 4), wrap_px_scaled)
-        char_w = max(4, int(math.ceil(target_px / char_px)))
+        self._longest_line_px = longest_px
+        non_empty_lines = self._logical_lines or [""]
+        self._is_single_unwrapped_line = (
+            len(non_empty_lines) == 1 and (longest_px + pad_px) <= wrap_px_scaled
+        )
 
-        avail_line_px = max(40, char_w * char_px - int(6 * self._scale))
-        est_lines = 0
-        for ln in (self._logical_lines or [""]):
-            if not ln:
-                est_lines += 1
-            else:
-                ln_px = self._font_bold.measure(ln)
-                est_lines += max(1, int(math.ceil(ln_px / avail_line_px)))
+        # Ajustar de forma compacta al texto real sin estirar textos cortos
+        target_px = min(max(longest_px + pad_px, zero_px * 2), wrap_px_scaled)
+        char_w = max(2, int(math.ceil(target_px / float(zero_px))))
 
+        if self._is_single_unwrapped_line:
+            est_lines = 1
+        else:
+            avail_line_px = max(40, char_w * zero_px - int(round(4 * self._scale)))
+            est_lines = 0
+            for ln in non_empty_lines:
+                if not ln:
+                    est_lines += 1
+                else:
+                    ln_px = self._font_bold.measure(ln)
+                    est_lines += max(1, int(math.ceil(ln_px / float(avail_line_px))))
+
+        self._last_synced_w = 0
         self.configure(width=char_w, height=max(1, est_lines))
-        self.after(20, self._sync_exact_display_lines)
+        if not self._is_single_unwrapped_line:
+            self.after(35, self._sync_exact_display_lines)
 
-    def _sync_exact_display_lines(self):
+    def _on_self_configure(self, event=None):
+        try:
+            if getattr(self, "_is_single_unwrapped_line", False):
+                if int(self.cget("height")) != 1:
+                    self.configure(height=1)
+                return
+            w = int(getattr(event, "width", 0) or self.winfo_width())
+            if w >= 30 and abs(w - getattr(self, "_last_synced_w", 0)) >= 4:
+                self._last_synced_w = w
+                self._sync_exact_display_lines()
+        except Exception:
+            pass
+
+    def _sync_exact_display_lines(self, attempt: int = 0):
         try:
             if not self.winfo_exists():
                 return
+            if getattr(self, "_is_single_unwrapped_line", False):
+                if int(self.cget("height")) != 1:
+                    self.configure(height=1)
+                return
+
+            actual_w = int(self.winfo_width())
+            # Nunca medir displaylines cuando el widget aún mide 1 px (sin mapear), pues envuelve letra por letra
+            if not self.winfo_ismapped() or actual_w < 30:
+                if attempt < 8:
+                    self.after(45, lambda: self._sync_exact_display_lines(attempt + 1))
+                return
+
             res = self.count("1.0", "end-1c", "displaylines")
-            if res and res[0] is not None:
-                # count("1.0", "end-1c", "displaylines") returns newlines/wraps BEFORE the last line, so total = res[0] + 1
-                exact_h = max(1, int(res[0]) + 1)
+            if res is not None:
+                n_disp = int(res[0]) if isinstance(res, (tuple, list)) else int(res)
+                exact_h = max(1, n_disp + 1)
                 if int(self.cget("height")) != exact_h:
                     self.configure(height=exact_h)
         except Exception:
@@ -2708,11 +2749,14 @@ class JarvisApp(ctk.CTk):
         self._chat_bubble_wrap = 550
         self._bubble_text_labels = []
         
-        # Load configuration, Permanent User Memory, Persistent Chat History, and Background Schedule Engine
+        # Load configuration, Permanent User Memory, In-Session Chat History, and Background Schedule Engine
         self.config = load_config()
         self.chat_font_size = int(self.config.get("font_size", 13) or 13)
         self.memory_store = UserMemoryStore()
         self.chat_history_store = ConversationHistoryStore()
+        # Cada vez que se abre J.A.R.V.I.S. inicia una conversación nueva y limpia,
+        # recordando todos los mensajes enviados durante esta misma sesión activa.
+        self.chat_history_store.clear()
         self._active_ai_signature = None
         self.schedule_manager = ScheduleManager(on_trigger_callback=self._on_schedule_triggered)
         self._schedule_countdown_labels = []
@@ -2721,6 +2765,11 @@ class JarvisApp(ctk.CTk):
         # Real-time Internal Hardware & Iron Man Armor Controller (<50 ms direct Serial/UDP/HTTP)
         self.hardware_controller = RealtimeHardwareController(app_config_getter=lambda: self.config)
         self.protocol_manager = ProtocolManager()
+        self.payment_vault = StarkPaymentVault()
+        self._pending_checkout_context = None
+        self._current_user_raw_message = ""
+        self._current_turn_was_clarifying = False
+        self._ui_call_queue = []
         self.hardware_controller.add_listener(self._on_devices_tab_hw_event)
         
         # State tracking for image input/output & 3D models
@@ -2742,13 +2791,17 @@ class JarvisApp(ctk.CTk):
         self.live_user_bubble = None
         self._defer_actions_mode = False
         self._deferred_action_queue = []
+        self._protocol_running = False
+        self._protocol_abort_requested = False
         
         # Autonomous Computer Control Agent (OS Agent)
         self.computer_agent = ComputerAgent(
             config=self.config,
             console_log_callback=self.console_log,
             confirmation_callback=self.ask_risk_confirmation,
-            open_app_callback=lambda app_name: self.open_app_by_name(app_name, notify=False, reuse_existing=True, allow_defer=False)
+            open_app_callback=lambda app_name: self.open_app_by_name(app_name, notify=False, reuse_existing=True, allow_defer=False),
+            payment_field_provider=self.payment_vault.get_secret_field_for_checkout,
+            payment_summary_provider=self.payment_vault.get_masked_summary,
         )
         self.bind("<Escape>", lambda e: self.abort_computer_control())
         
@@ -2777,7 +2830,26 @@ class JarvisApp(ctk.CTk):
         # Show default tab (Chat) & bind responsive layout handler
         self.show_view("chat", self.btn_tab_chat)
         self.bind("<Configure>", self._on_window_resize)
+        self._poll_ui_call_queue()
         self._print_startup_terminal_banner()
+
+    def _schedule_on_ui(self, fn):
+        """Despacha callbacks desde hilos secundarios al hilo principal de forma 100% segura en Python 3.15."""
+        self._ui_call_queue.append(fn)
+
+    def _poll_ui_call_queue(self):
+        try:
+            if not self.winfo_exists():
+                return
+            while self._ui_call_queue:
+                fn = self._ui_call_queue.pop(0)
+                try:
+                    fn()
+                except Exception as ex:
+                    logger.debug(f"UI queue callback warning: {ex}")
+            self.after(30, self._poll_ui_call_queue)
+        except Exception:
+            pass
 
     def _on_window_resize(self, event=None):
         """Adapts paddings, button widths, sidebar, and bubble wrap lengths when resized small."""
@@ -2953,6 +3025,16 @@ class JarvisApp(ctk.CTk):
         )
 
         cad_prog = self.config.get("cad_default_program", "FreeCAD")
+        pay_summary = self.payment_vault.get_masked_summary() if hasattr(self, "payment_vault") else {"has_card": False}
+        if pay_summary.get("has_card"):
+            pay_status_line = (
+                f"Método de pago guardado en Stark Pay: {pay_summary['brand']} terminada en •••• {pay_summary['last4']} "
+                f"(Titular: {pay_summary['cardholder_name']})"
+                + (f" | Dirección de entrega registrada: {pay_summary['delivery_address']}" if pay_summary.get("delivery_address") else "")
+            )
+        else:
+            pay_status_line = "Sin tarjeta guardada aún en Configuración -> Método de Pago."
+
         computer_and_memory_instruction = (
             "\n\nCONTINUIDAD DE LA CONVERSACIÓN, MEMORIA PERMANENTE Y PROGRAMACIONES:\n"
             "0. CONTINUIDAD ESTRICTA DEL HILO CONVERSACIONAL: Presta máxima atención a TODO el historial de mensajes de esta conversación (y al resumen previo si existe). "
@@ -2972,10 +3054,14 @@ class JarvisApp(ctk.CTk):
             f"- CREAR UN NUEVO MODELO CAD ('Image to model (CAD)'): Cuando el usuario te pida diseñar o crear un NUEVO modelo CAD / pieza mecánica o funcional (por ejemplo, 'crea un soporte de celular', con o sin boceto), invoca 'control_computer' con `target_app='Image to model (CAD)'` y describe en `task_description` que debe escribir el Nombre del Modelo, llenar 'Especificaciones / Medidas en mm', cargar el boceto si aplica y pulsar 'Crear Modelo CAD' (al terminar se abrirá solo en `{cad_prog}` y la ventana quedará lista).\n"
             "- Cuando el usuario te pida hacer algo AHORA MISMO en cualquier programa externo autorizado (ej. 'en Chrome busca X', 'en Postman haz X'), invoca 'control_computer' indicando 'target_app'. "
             "Al invocar herramientas, responde con una confirmación breve y natural.\n\n"
-            "PROTOCOLO DE CLARIFICACIÓN INTELIGENTE (UNA SOLA PREGUNTA):\n"
-            "1. Si falta un dato personal indispensable (ej. 'ordena una pizza' sin decir de qué tipo, y tampoco está en tu memoria), NO invoques herramientas aún: haz UNA SOLA pregunta breve.\n"
-            "2. En cuanto el usuario responda tu pregunta, PROHIBIDO volver a preguntar: ejecuta de inmediato.\n"
-            "3. Si la petición ya es específica (ej. 'escribe algo sobre energías renovables'), NO preguntes nada y hazlo directamente."
+            "COMPRAS INTELIGENTES, MÉTODO DE PAGO STARK PAY Y REGLA DE ESPECIFICIDAD:\n"
+            f"- Estado actual de pago: {pay_status_line}\n"
+            "- REGLA CLAVE (¿QUÉ TAN ESPECÍFICO ES EL USUARIO?):\n"
+            "  1. SI LA ORDEN DE COMPRA ES GENÉRICA / AMBIGUA (ej. 'compra una pizza', 'pide una hamburguesa', 'compra unos audífonos', sin indicar de qué especialidad, sabor o tipo): "
+            "ANTES DE MOVER UN SOLO DEDO (**PROHIBIDO invocar `control_computer` o abrir apps**), responde directamente por chat preguntándole qué tipo o especialidad quiere (ej. '¿De qué especialidad desea la pizza, Señor?').\n"
+            "  2. SI LA ORDEN DE COMPRA YA ES ESPECÍFICA (ej. 'Jarvis pide una pizza de peperoni', 'compra una pizza hawaiana grande', 'compra un cable USB-C de 2 metros'): "
+            "**PROHIBIDO hacer preguntas previas**. Asume con criterio autónomo cualquier detalle secundario menor (ej. tamaño mediano/grande estándar y navegador `Chrome`) e invoca **DE INMEDIATO** `control_computer` con `target_app='Chrome'` indicando agregar ese producto exacto al carrito y detenerse en el resumen del carrito para que el usuario confirme el pago con su tarjeta guardada.\n"
+            "  3. En cuanto el usuario responda tu pregunta tras una orden genérica (ej. responde 'de peperoni'), ejecuta `control_computer` de inmediato sin volver a preguntar.\n"
         )
         return (sys_prompt or "") + persona_block + apps_context + protocols_block + computer_and_memory_instruction
 
@@ -3813,19 +3899,28 @@ class JarvisApp(ctk.CTk):
         if self.live_user_bubble is not None:
             return
 
-        bubble_outer = ctk.CTkFrame(self.chat_scroll, fg_color="transparent")
-        bubble_outer.pack(fill="x", padx=10, pady=5)
+        bubble_outer = ctk.CTkFrame(self.chat_scroll, fg_color="transparent", height=10)
+        bubble_outer.pack(fill="x", padx=10, pady=4)
 
-        bubble = ctk.CTkFrame(bubble_outer, fg_color="#1e272e", border_width=1, border_color="#ffb300")
+        bubble = ctk.CTkFrame(
+            bubble_outer,
+            width=10,
+            height=10,
+            corner_radius=10,
+            fg_color="#1e272e",
+            border_width=1,
+            border_color="#ffb300",
+        )
         bubble.pack(side="right", padx=(50, 5))
 
         lbl_sender = ctk.CTkLabel(
             bubble, 
             text="Usuario  🎙️ (hablando...)", 
-            font=("Segoe UI", 11, "bold"), 
+            font=("Segoe UI", 10, "bold"), 
+            height=16,
             text_color="#ffb300"
         )
-        lbl_sender.pack(anchor="w", padx=12, pady=(6, 2))
+        lbl_sender.pack(anchor="w", padx=10, pady=(5, 1))
 
         lbl_text = ctk.CTkLabel(
             bubble,
@@ -3835,7 +3930,7 @@ class JarvisApp(ctk.CTk):
             justify="left",
             wraplength=self._chat_bubble_wrap
         )
-        lbl_text.pack(anchor="w", padx=12, pady=(0, 8))
+        lbl_text.pack(anchor="w", padx=10, pady=(1, 6))
         self._bubble_text_labels.append(lbl_text)
 
         self.live_user_bubble = {
@@ -3886,6 +3981,10 @@ class JarvisApp(ctk.CTk):
             self.add_chat_bubble("Usuario", final_text)
 
         self.chat_input.delete(0, "end")
+        if self._pending_checkout_context is not None and self._try_handle_checkout_reply(final_text):
+            self.live_turn_busy = False
+            return
+
         self.lbl_live_status.configure(text="🤖 J.A.R.V.I.S. procesando respuesta...")
         self.lbl_live_transcript.configure(text=f'"{final_text}"')
 
@@ -3897,7 +3996,10 @@ class JarvisApp(ctk.CTk):
                 self._defer_actions_mode = True
                 try:
                     if self.jarvis_ai:
-                        response = self.jarvis_ai.send_message(final_text)
+                        self._current_user_raw_message = final_text
+                        self._current_turn_was_clarifying = bool(getattr(self.jarvis_ai, "awaiting_clarification", False))
+                        outbound_msg = self._augment_purchase_message_for_ai(final_text, self._current_turn_was_clarifying)
+                        response = self.jarvis_ai.send_message(outbound_msg)
                         if hasattr(self, "chat_history_store") and self.chat_history_store:
                             self.chat_history_store.append_turn("user", final_text)
                             self.chat_history_store.append_turn("assistant", response)
@@ -3907,6 +4009,8 @@ class JarvisApp(ctk.CTk):
                     logger.error(f"Error calling {provider}: {e}")
                     response = f"Lo siento, señor. He experimentado una anomalía en mi núcleo de comunicación ({provider}). Error: {str(e)}"
                 finally:
+                    self._current_user_raw_message = ""
+                    self._current_turn_was_clarifying = False
                     self._defer_actions_mode = False
                     pending_actions = list(self._deferred_action_queue)
                     self._deferred_action_queue.clear()
@@ -4579,15 +4683,23 @@ class JarvisApp(ctk.CTk):
         border_col = "#00e5ff" if sender == "J.A.R.V.I.S." else "#ffb300"
         text_col = "#00e5ff" if sender == "J.A.R.V.I.S." else "#ffb300"
         
-        bubble_outer = ctk.CTkFrame(self.chat_scroll, fg_color="transparent")
-        bubble_outer.pack(fill="x", padx=10, pady=5)
+        bubble_outer = ctk.CTkFrame(self.chat_scroll, fg_color="transparent", height=10)
+        bubble_outer.pack(fill="x", padx=10, pady=4)
         
-        bubble = ctk.CTkFrame(bubble_outer, fg_color=bg_col, border_width=1, border_color=border_col)
+        bubble = ctk.CTkFrame(
+            bubble_outer,
+            width=10,
+            height=10,
+            corner_radius=10,
+            fg_color=bg_col,
+            border_width=1,
+            border_color=border_col,
+        )
         bubble.pack(side="left" if sender == "J.A.R.V.I.S." else "right", padx=(5, 50) if sender == "J.A.R.V.I.S." else (50, 5))
         
         # Name tag
-        lbl_sender = ctk.CTkLabel(bubble, text=sender, font=("Segoe UI", 11, "bold"), text_color=text_col)
-        lbl_sender.pack(anchor="w", padx=12, pady=(6, 2))
+        lbl_sender = ctk.CTkLabel(bubble, text=sender, font=("Segoe UI", 10, "bold"), height=16, text_color=text_col)
+        lbl_sender.pack(anchor="w", padx=10, pady=(5, 1))
         
         # Display image thumbnail if present
         if image_path and os.path.exists(image_path):
@@ -4635,7 +4747,7 @@ class JarvisApp(ctk.CTk):
                 scroll_canvas=getattr(self.chat_scroll, "_parent_canvas", None),
                 on_double_click=lambda e, t=text: self.copy_to_clipboard(t),
             )
-            lbl_text.pack(anchor="w", padx=12, pady=(2, 8))
+            lbl_text.pack(anchor="w", padx=10, pady=(1, 6))
             self._bubble_text_labels.append(lbl_text)
 
             # Double click on bubble frame also copies text
@@ -4857,6 +4969,11 @@ class JarvisApp(ctk.CTk):
             self._cancel_live_user_bubble()
             
         self.add_chat_bubble("Usuario", message, image_path=image_to_send)
+
+        # Si hay un carrito esperando confirmación de pago y el usuario escribe "confirmar" o "cancelar", procesarlo directo
+        if not image_to_send and self._pending_checkout_context is not None:
+            if self._try_handle_checkout_reply(message):
+                return
         
         if not self.jarvis_ai:
             provider = self.config.get("ai_provider", "DeepSeek")
@@ -4877,6 +4994,33 @@ class JarvisApp(ctk.CTk):
             daemon=True
         ).start()
 
+    def _augment_purchase_message_for_ai(self, message: str, was_clarifying: bool) -> str:
+        """
+        Refuerza con precisión determinista si J.A.R.V.I.S. debe preguntar primero (orden genérica)
+        o actuar de inmediato sin preguntar nada (orden específica).
+        """
+        if not message or was_clarifying:
+            return message
+        mem_txt = (self.config.get("about_me", "") or "") + "\n" + (
+            self.memory_store.format_for_prompt() if hasattr(self, "memory_store") else ""
+        )
+        is_ambig, cat, suggested_q = PurchaseSpecificityAnalyzer.check_ambiguous_purchase(message, memory_text=mem_txt)
+        if is_ambig:
+            return (
+                f"{message}\n\n"
+                f"[DIRECTIVA DE ESPECIFICIDAD STARK: El usuario pidió '{cat}' de manera general y existen muchas opciones. "
+                f"ESTÁ PROHIBIDO invocar `control_computer` o abrir aplicaciones todavía. "
+                f"Respóndele únicamente por chat de forma breve preguntándole: {suggested_q}]"
+            )
+        if PurchaseSpecificityAnalyzer.is_purchase_intent(message):
+            return (
+                f"{message}\n\n"
+                "[DIRECTIVA DE ESPECIFICIDAD STARK: El usuario YA fue específico sobre lo que desea pedir/comprar. "
+                "PROHIBIDO hacerle preguntas previas. Invoca DE INMEDIATO `control_computer` (usando 'Chrome' si es compra web) "
+                "indicando que busque y agregue ese producto exacto al carrito y se detenga en el resumen del carrito para pedir confirmación de pago.]"
+            )
+        return message
+
     def process_ai_response(self, message, image_path=None):
         provider = self.config.get("ai_provider", "DeepSeek")
         pending_actions = []
@@ -4886,12 +5030,17 @@ class JarvisApp(ctk.CTk):
                 self._defer_actions_mode = True
             try:
                 self._turn_image_path = image_path
-                response = self.jarvis_ai.send_message(message, image_path=image_path)
+                self._current_user_raw_message = message
+                self._current_turn_was_clarifying = bool(getattr(self.jarvis_ai, "awaiting_clarification", False))
+                outbound_msg = self._augment_purchase_message_for_ai(message, self._current_turn_was_clarifying)
+                response = self.jarvis_ai.send_message(outbound_msg, image_path=image_path)
                 if hasattr(self, "chat_history_store") and self.chat_history_store:
                     self.chat_history_store.append_turn("user", message, image_path=image_path)
                     self.chat_history_store.append_turn("assistant", response)
             finally:
                 self._turn_image_path = None
+                self._current_user_raw_message = ""
+                self._current_turn_was_clarifying = False
                 if self._defer_actions_mode:
                     self._defer_actions_mode = False
                     pending_actions = list(self._deferred_action_queue)
@@ -4921,6 +5070,9 @@ class JarvisApp(ctk.CTk):
 
     def abort_computer_control(self):
         """Emergency stop abort method triggered by button or Esc."""
+        if getattr(self, "_protocol_running", False):
+            self._protocol_abort_requested = True
+            self.console_log("🛑 Solicitud de detención manual del protocolo activo (Kill Switch).")
         if hasattr(self, 'computer_agent') and self.computer_agent and self.computer_agent.is_running:
             self.console_log("🛑 Solicitud de detención manual del control del sistema (Kill Switch).")
             self.computer_agent.abort()
@@ -4945,11 +5097,278 @@ class JarvisApp(ctk.CTk):
         evt.wait(timeout=30)
         return res[0]
 
-    def trigger_computer_control(self, task_description, target_app=""):
-        """Initiates autonomous computer use by the ComputerAgent, enforcing app authorization."""
+    def add_checkout_confirmation_bubble(self, checkout_payload: dict):
+        """
+        Renderiza en el chat una tarjeta interactiva Stark Pay con el resumen del carrito,
+        la tarjeta enmascarada registrada y botones directos '✅ Confirmar' y '✕ Cancelar'
+        (además de aceptar 'confirmar' por texto o voz).
+        """
+        store = checkout_payload.get("store_name") or "Tienda en línea"
+        items = checkout_payload.get("items_summary") or "Artículos seleccionados"
+        total = checkout_payload.get("total_amount") or "Ver total en pantalla"
+        pay_info = self.payment_vault.get_masked_summary()
+
+        bubble_outer = ctk.CTkFrame(self.chat_scroll, fg_color="transparent", height=10)
+        bubble_outer.pack(fill="x", padx=10, pady=6)
+
+        card = ctk.CTkFrame(
+            bubble_outer,
+            fg_color="#0b192c",
+            border_width=2,
+            border_color="#ffb300",
+            corner_radius=12,
+        )
+        card.pack(side="left", padx=(5, 45))
+
+        ctk.CTkLabel(
+            card,
+            text="J.A.R.V.I.S.  •  🛒 RESUMEN DEL CARRITO (STARK PAY)",
+            font=("Segoe UI", 11, "bold"),
+            text_color="#ffb300",
+        ).pack(anchor="w", padx=14, pady=(8, 4))
+
+        details_box = ctk.CTkFrame(card, fg_color="#071120", border_width=1, border_color="#1c2f4a", corner_radius=8)
+        details_box.pack(fill="x", padx=14, pady=(2, 8))
+
+        ctk.CTkLabel(
+            details_box,
+            text=f"🏪 Comercio:  {store}",
+            font=("Segoe UI", 12, "bold"),
+            text_color="#00e5ff",
+            anchor="w",
+            justify="left",
+            wraplength=max(240, self._chat_bubble_wrap - 40),
+        ).pack(anchor="w", padx=12, pady=(8, 2))
+
+        ctk.CTkLabel(
+            details_box,
+            text=f"🍕 Pedido / Carrito:  {items}",
+            font=("Segoe UI", 12),
+            text_color="#ecf0f1",
+            anchor="w",
+            justify="left",
+            wraplength=max(240, self._chat_bubble_wrap - 40),
+        ).pack(anchor="w", padx=12, pady=2)
+
+        ctk.CTkLabel(
+            details_box,
+            text=f"💰 Total estimado:  {total}",
+            font=("Segoe UI", 12, "bold"),
+            text_color="#2ed573",
+            anchor="w",
+            justify="left",
+        ).pack(anchor="w", padx=12, pady=2)
+
+        if pay_info.get("has_card"):
+            card_line = (
+                f"💳 Tarjeta a utilizar:  {pay_info['brand']} {pay_info['masked_number']} "
+                f"(Titular: {pay_info['cardholder_name']})"
+            )
+            card_col = "#ffb300"
+        else:
+            card_line = "⚠️ Sin tarjeta registrada: Guarda tu tarjeta en ⚙️ Configuración -> Método de Pago antes de confirmar."
+            card_col = "#ff6b81"
+
+        lbl_card_used = ctk.CTkLabel(
+            details_box,
+            text=card_line,
+            font=("Segoe UI", 11, "bold"),
+            text_color=card_col,
+            anchor="w",
+            justify="left",
+            wraplength=max(240, self._chat_bubble_wrap - 40),
+        )
+        lbl_card_used.pack(anchor="w", padx=12, pady=(2, 8))
+
+        lbl_question = ctk.CTkLabel(
+            card,
+            text="¿Confirma la compra con los datos de su tarjeta guardada, Señor?\n(Puede pulsar 'Confirmar' o escribir/decir \"confirmar\" en el chat).",
+            font=("Segoe UI", 12),
+            text_color="#e8f1f8",
+            justify="left",
+            anchor="w",
+            wraplength=max(240, self._chat_bubble_wrap - 25),
+        )
+        lbl_question.pack(anchor="w", padx=14, pady=(0, 8))
+
+        btn_row = ctk.CTkFrame(card, fg_color="transparent")
+        btn_row.pack(fill="x", padx=14, pady=(0, 10))
+
+        btn_confirm = ctk.CTkButton(
+            btn_row,
+            text="✅ Confirmar",
+            font=("Segoe UI", 12, "bold"),
+            fg_color="#2ed573",
+            hover_color="#26af5f",
+            text_color="#050b16",
+            width=135,
+            height=34,
+            command=lambda: self.confirm_pending_checkout(from_chat_text=False),
+        )
+        btn_confirm.pack(side="left", padx=(0, 8))
+
+        btn_cancel = ctk.CTkButton(
+            btn_row,
+            text="✕ Cancelar",
+            font=("Segoe UI", 12, "bold"),
+            fg_color="#e84118",
+            hover_color="#c23616",
+            text_color="#ffffff",
+            width=110,
+            height=34,
+            command=lambda: self.cancel_pending_checkout(from_chat_text=False),
+        )
+        btn_cancel.pack(side="left", padx=(0, 8))
+
+        if not pay_info.get("has_card"):
+            ctk.CTkButton(
+                btn_row,
+                text="⚙️ Configurar Tarjeta",
+                font=("Segoe UI", 11, "bold"),
+                fg_color="#1c2541",
+                hover_color="#00a8ff",
+                width=150,
+                height=34,
+                command=lambda: self.show_view("config", self.btn_tab_config),
+            ).pack(side="left")
+
+        checkout_payload["_ui_widgets"] = {
+            "btn_confirm": btn_confirm,
+            "btn_cancel": btn_cancel,
+            "lbl_question": lbl_question,
+            "card": card,
+        }
+        self.after(50, lambda: self.chat_scroll._parent_canvas.yview_moveto(1.0))
+
+    def _try_handle_checkout_reply(self, user_text: str) -> bool:
+        """
+        Reconoce respuestas por texto o voz ('confirmar', 'sí, confirma', 'cancelar', etc.)
+        cuando existe un carrito pendiente de confirmación de pago.
+        """
+        if self._pending_checkout_context is None:
+            return False
+        low = str(user_text or "").strip().lower()
+        low_clean = re.sub(r"[¡!¿?.,;]+", "", low).strip()
+
+        confirm_patterns = (
+            r"^(?:s[ií]\s*)?(?:confirmo|confirmar|confirmado|procede|proceder|adelante|hazlo|paga|pagar|compra|comprar|autorizo|ok\s+confirma|dale)$",
+            r"\b(?:confirmo\s+la\s+compra|confirmar\s+compra|procede\s+con\s+el\s+pago|s[ií]\s+confirmo)\b",
+        )
+        cancel_patterns = (
+            r"^(?:no|cancela|cancelar|det[eé]n|olv[ií]dalo|abortar|no\s+gracias|no\s+confirmar)$",
+            r"\b(?:cancela\s+la\s+compra|no\s+la\s+compres|cancelar\s+pedido)\b",
+        )
+
+        if any(re.search(pat, low_clean) for pat in confirm_patterns):
+            self.confirm_pending_checkout(from_chat_text=True)
+            return True
+        if any(re.search(pat, low_clean) for pat in cancel_patterns):
+            self.cancel_pending_checkout(from_chat_text=True)
+            return True
+        return False
+
+    def confirm_pending_checkout(self, from_chat_text: bool = False):
+        """Autoriza y lanza la Fase 2 del pago usando los datos encriptados de la tarjeta guardada."""
+        ctx = self._pending_checkout_context
+        if not ctx:
+            return
+
+        pay_info = self.payment_vault.get_masked_summary()
+        if not pay_info.get("has_card"):
+            warn_msg = (
+                "Señor, aún no hay una tarjeta registrada en **⚙️ Configuración -> Método de Pago**. "
+                "Guarde ahí los datos de su tarjeta y vuelva a pulsar **Confirmar** (o escriba `confirmar`) para completar el pedido."
+            )
+            self.add_chat_bubble("J.A.R.V.I.S.", warn_msg)
+            self.show_view("config", self.btn_tab_config)
+            return
+
+        self._pending_checkout_context = None
+        if not from_chat_text:
+            self.add_chat_bubble("Usuario", "✅ Confirmar compra")
+
+        ui_w = ctx.get("_ui_widgets") or {}
+        try:
+            if ui_w.get("btn_confirm") and ui_w["btn_confirm"].winfo_exists():
+                ui_w["btn_confirm"].configure(state="disabled", text="✅ Confirmado")
+            if ui_w.get("btn_cancel") and ui_w["btn_cancel"].winfo_exists():
+                ui_w["btn_cancel"].configure(state="disabled")
+            if ui_w.get("card") and ui_w["card"].winfo_exists():
+                ui_w["card"].configure(border_color="#2ed573")
+        except Exception:
+            pass
+
+        store = ctx.get("store_name") or "la tienda"
+        items = ctx.get("items_summary") or "el pedido"
+        ack_msg = (
+            f"Confirmación recibida, **Señor**. Procediendo a completar el pago de **{items}** en **{store}** "
+            f"con su tarjeta **{pay_info['brand']} •••• {pay_info['last4']}**."
+        )
+        self._record_async_jarvis_message(ack_msg)
+        self.add_chat_bubble("J.A.R.V.I.S.", ack_msg)
+        if self.live_talking_active:
+            threading.Thread(target=lambda: self.speak_text_sync(ack_msg), daemon=True).start()
+
+        phase2_task = (
+            f"FASE 2 DE COMPRA CONFIRMADA POR EL USUARIO: En la pantalla actual de checkout/pago de '{store}', "
+            f"ingresa los datos de la tarjeta guardada usando 'fill_saved_payment_field' "
+            f"(campos: 'cardholder_name', 'card_number', 'expiry' o 'expiry_month'/'expiry_year', 'cvv', "
+            f"y 'address'/'phone' si faltan) y pulsa el botón final para pagar y completar el pedido de '{items}'."
+        )
+        self.trigger_computer_control(
+            task_description=phase2_task,
+            target_app=ctx.get("target_app") or "Chrome",
+            checkout_authorized=True,
+        )
+
+    def cancel_pending_checkout(self, from_chat_text: bool = False):
+        """Cancela el proceso de pago pendiente sin realizar ningún cargo."""
+        ctx = self._pending_checkout_context
+        if not ctx:
+            return
+        self._pending_checkout_context = None
+        if not from_chat_text:
+            self.add_chat_bubble("Usuario", "✕ Cancelar compra")
+
+        ui_w = ctx.get("_ui_widgets") or {}
+        try:
+            if ui_w.get("btn_confirm") and ui_w["btn_confirm"].winfo_exists():
+                ui_w["btn_confirm"].configure(state="disabled")
+            if ui_w.get("btn_cancel") and ui_w["btn_cancel"].winfo_exists():
+                ui_w["btn_cancel"].configure(state="disabled", text="✕ Cancelado")
+            if ui_w.get("card") and ui_w["card"].winfo_exists():
+                ui_w["card"].configure(border_color="#57606f")
+        except Exception:
+            pass
+
+        msg = "Entendido, **Señor**. He cancelado la operación de pago; no se realizó ningún cargo a su tarjeta."
+        self._record_async_jarvis_message(msg)
+        self.add_chat_bubble("J.A.R.V.I.S.", msg)
+        if self.live_talking_active:
+            threading.Thread(target=lambda: self.speak_text_sync(msg), daemon=True).start()
+
+    def trigger_computer_control(self, task_description, target_app="", checkout_authorized: bool = False):
+        """Initiates autonomous computer use by the ComputerAgent, enforcing app authorization & specificity."""
         if hasattr(self, 'computer_agent') and self.computer_agent and self.computer_agent.is_running:
             self.console_log("Advertencia: Ya existe una tarea de control en ejecución.")
             return "Ya hay una tarea de control en progreso, señor."
+
+        # Compuerta determinista de especificidad: si el usuario dijo "compra una pizza" sin especificar tipo,
+        # bloquear el movimiento del ratón para que J.A.R.V.I.S. pregunte primero en el chat.
+        if not checkout_authorized and not getattr(self, "_current_turn_was_clarifying", False):
+            raw_u = getattr(self, "_current_user_raw_message", "") or ""
+            mem_txt = (self.config.get("about_me", "") or "") + "\n" + (
+                self.memory_store.format_for_prompt() if hasattr(self, "memory_store") else ""
+            )
+            is_ambig, cat, suggested_q = PurchaseSpecificityAnalyzer.check_ambiguous_purchase(raw_u, memory_text=mem_txt)
+            if is_ambig:
+                self.console_log(f"🛑 [ESPECIFICIDAD]: Petición genérica detectada ('{raw_u}') -> solicitando detalle por chat antes de mover el ratón.")
+                if self.jarvis_ai:
+                    self.jarvis_ai.awaiting_clarification = True
+                return (
+                    f"ALTO PREVENTIVO (FALTA DE ESPECIFICIDAD): El usuario pidió '{cat}' de forma general sin elegir opción. "
+                    f"NO se inició el control del ratón todavía. Pregúntale ahora mismo por chat de manera breve y natural: {suggested_q}"
+                )
 
         # Auto-infer authorized target_app from task_description if omitted by the LLM
         if not target_app:
@@ -4987,7 +5406,7 @@ class JarvisApp(ctk.CTk):
                 self.chat_input.configure(
                     placeholder_text="🤖 J.A.R.V.I.S. está controlando la pantalla... Presione 'Esc' o el botón rojo para cancelar."
                 )
-            self.after(0, set_working_ui)
+            self._schedule_on_ui(set_working_ui)
 
             # 2. If target app is specified and authorized, check if already open & bring window to front (or launch once)
             if target_app:
@@ -5059,23 +5478,66 @@ class JarvisApp(ctk.CTk):
                                     ))
                             threading.Thread(target=_spk_done, daemon=True).start()
 
-                self.after(0, restore_ui)
+                self._schedule_on_ui(restore_ui)
 
-            # 4. Launch agent in background thread
-            def run_agent():
-                if not hasattr(self, 'computer_agent') or not self.computer_agent:
-                    self.computer_agent = ComputerAgent(
-                        config=self.config,
-                        console_log_callback=self.console_log,
-                        confirmation_callback=self.ask_risk_confirmation,
-                        open_app_callback=lambda app_name: self.open_app_by_name(app_name, notify=False, reuse_existing=True, allow_defer=False)
+            def on_checkout_pause(checkout_payload):
+                self._pending_checkout_context = checkout_payload
+
+                def show_checkout_ui():
+                    self.btn_send.configure(
+                        text="ENVIAR",
+                        fg_color="#00a8ff",
+                        hover_color="#00c0ff",
+                        text_color="#ffffff",
+                        state="normal",
+                        command=self.send_user_message,
                     )
-                self.computer_agent.run_task(
-                    task_description=task_description,
-                    target_app=target_app,
-                    max_steps=20,
-                    on_finish_callback=on_finish
+                    self.chat_input.configure(
+                        placeholder_text='Escriba "confirmar" o pulse el botón ✅ Confirmar del resumen para pagar...'
+                    )
+                    summary_txt = (
+                        f"Resumen del carrito listo en {checkout_payload.get('store_name', 'la tienda')}: "
+                        f"{checkout_payload.get('items_summary', '')} por {checkout_payload.get('total_amount', '')}. "
+                        "¿Confirma la compra con los datos de su tarjeta guardada?"
+                    )
+                    self._record_async_jarvis_message(summary_txt)
+                    self.add_checkout_confirmation_bubble(checkout_payload)
+                    self.notify_task_completion(
+                        "🛒 J.A.R.V.I.S. — Confirmar Compra",
+                        f"{checkout_payload.get('items_summary', 'Carrito listo')} ({checkout_payload.get('total_amount', '')}). Confirma en el chat.",
+                        level="info",
+                    )
+                    if self.live_talking_active:
+                        self.live_wake_active_until = time.time() + 25.0
+                        self.lbl_live_status.configure(text="🔊 J.A.R.V.I.S. esperando confirmación de compra...")
+                        threading.Thread(target=lambda: self.speak_text_sync(summary_txt), daemon=True).start()
+
+                self._schedule_on_ui(show_checkout_ui)
+
+            # 4. Launch agent in background thread (marcando is_running=True antes de iniciar el hilo para sincronía exacta con protocolos)
+            if not hasattr(self, 'computer_agent') or not self.computer_agent:
+                self.computer_agent = ComputerAgent(
+                    config=self.config,
+                    console_log_callback=self.console_log,
+                    confirmation_callback=self.ask_risk_confirmation,
+                    open_app_callback=lambda app_name: self.open_app_by_name(app_name, notify=False, reuse_existing=True, allow_defer=False),
+                    payment_field_provider=self.payment_vault.get_secret_field_for_checkout,
+                    payment_summary_provider=self.payment_vault.get_masked_summary,
                 )
+            self.computer_agent.is_running = True
+
+            def run_agent():
+                try:
+                    self.computer_agent.run_task(
+                        task_description=task_description,
+                        target_app=target_app,
+                        max_steps=20,
+                        on_finish_callback=on_finish,
+                        checkout_authorized=checkout_authorized,
+                        on_checkout_pause_callback=on_checkout_pause,
+                    )
+                finally:
+                    self.computer_agent.is_running = False
 
             threading.Thread(target=run_agent, daemon=True).start()
 
@@ -6669,48 +7131,398 @@ class JarvisApp(ctk.CTk):
         self._refresh_ai_prompt_in_place()
         self.refresh_protocols_list()
 
-    def execute_protocol(self, proto: dict) -> str:
+    @staticmethod
+    def _fallback_split_protocol_steps(instructions: str) -> list:
         """
-        Cuando el usuario activa un protocolo desde el botón ▶ ACTIVAR, envía las instrucciones
-        naturales directamente al cerebro de J.A.R.V.I.S. para que él mismo interprete y ejecute
-        todas las herramientas necesarias sin hacer preguntas.
+        Descomponedor determinista de respaldo en español: divide un párrafo natural en pasos
+        ordenados sin omitir cláusulas cuando se trabaja offline o si falla el JSON del modelo.
+        """
+        raw = str(instructions or "").strip()
+        if not raw:
+            return []
+
+        # 1. Separar por saltos de línea y punto y coma
+        coarse_chunks = []
+        for line in re.split(r"[\r\n;]+", raw):
+            cleaned = re.sub(r"^\s*(?:paso\s*\d+\s*[:.-]?|\d+\s*[.):-]|\-|\•|\*)\s*", "", line, flags=re.IGNORECASE).strip()
+            if cleaned:
+                coarse_chunks.append(cleaned)
+
+        # 2. Separar conectores secuenciales explícitos respetando el orden exacto
+        seq_pattern = re.compile(
+            r"(?:,\s*|\s+)(?:y\s+)?(?:luego|despu[eé]s|posteriormente|a\s+continuaci[oó]n|seguidamente|por\s+[uú]ltimo|finalmente)\s+"
+            r"|\.\s+(?=[A-ZÁÉÍÓÚÑa-záéíóúñ])",
+            flags=re.IGNORECASE,
+        )
+        verb_lookahead = (
+            r"(?:abre|abrir|ejecuta|ejecutar|enciende|encender|apaga|apagar|activa|activar|"
+            r"desactiva|desactivar|cierra|cerrar|mueve|mover|sube|subir|baja|bajar|ajusta|ajustar|"
+            r"pon|poner|reproduce|reproducir|busca|buscar|escribe|escribir|crea|crear|genera|generar|"
+            r"espera|esperar|aguarda|programa|programar|inicia|iniciar|levanta|levantar|sella|sellar)\b"
+        )
+        clause_pattern = re.compile(
+            rf",\s*(?:y\s+)?(?={verb_lookahead})|\s+y\s+(?:tambi[eé]n\s+)?(?={verb_lookahead})",
+            flags=re.IGNORECASE,
+        )
+
+        steps = []
+        for chunk in coarse_chunks:
+            for sub in seq_pattern.split(chunk):
+                sub = sub.strip(" .,")
+                if not sub:
+                    continue
+                parts = [p.strip(" .,") for p in clause_pattern.split(sub) if p.strip(" .,")]
+                steps.extend(parts)
+
+        return steps if steps else [raw]
+
+    def _decompose_protocol_instructions(self, proto_name: str, instructions: str) -> list:
+        """
+        Convierte el bloque de texto libre del protocolo en una lista ordenada de pasos atómicos
+        [paso_1, paso_2, ..., paso_N] usando la IA activa (temperature=0.0) con respaldo determinista.
+        """
+        instr = str(instructions or "").strip()
+        if not instr:
+            return []
+
+        fallback_steps = self._fallback_split_protocol_steps(instr)
+        provider = self.config.get("ai_provider", "DeepSeek")
+
+        apps_names = [a.get("name", "") for a in self.config.get("apps", []) if a.get("name")]
+        decomp_prompt = (
+            f"Eres el planificador secuencial de Protocolos Stark de J.A.R.V.I.S.\n"
+            f"El usuario definió el protocolo '{proto_name}' con estas instrucciones en lenguaje natural:\n"
+            f"\"\"\"{instr}\"\"\"\n\n"
+            f"Aplicaciones/scripts registrados: {apps_names}\n\n"
+            "TAREA: Descompón las instrucciones en una lista JSON ordenada de pasos ejecutables bajo la clave \"steps\".\n"
+            "REGLAS ESTRICTAS E INQUEBRANTABLES:\n"
+            "1. ORDEN 100% EXACTO: Mantén exactamente el mismo orden cronológico en que el usuario escribió las acciones de principio a fin.\n"
+            "2. CERO OMISIONES: Toda acción mencionada por el usuario (abrir app/script, mover pieza del traje/hardware, encender/apagar domótica, esperar X segundos, recordar algo, usar ratón/teclado en un programa) DEBE aparecer como paso.\n"
+            "3. UN SISTEMA POR PASO: Separa acciones de sistemas distintos en pasos independientes. Si dos micro-acciones ocurren seguidas DENTRO de la misma aplicación externa con interfaz gráfica (ej. 'abre Chrome y entra a YouTube a poner villancicos'), agrúpalas en un solo paso claro sobre esa app (ej. 'En Chrome entra a YouTube y reproduce villancicos').\n"
+            "4. Responde ÚNICAMENTE con JSON válido con el formato exacto: {\"steps\": [\"paso 1\", \"paso 2\"]}"
+        )
+
+        try:
+            if provider == "DeepSeek" and self.config.get("deepseek_api_key"):
+                import requests
+                resp = requests.post(
+                    "https://api.deepseek.com/chat/completions",
+                    headers={
+                        "Authorization": f"Bearer {self.config.get('deepseek_api_key')}",
+                        "Content-Type": "application/json",
+                    },
+                    json={
+                        "model": self.config.get("deepseek_model", "deepseek-chat"),
+                        "messages": [{"role": "user", "content": decomp_prompt}],
+                        "response_format": {"type": "json_object"},
+                        "temperature": 0.0,
+                        "max_tokens": 1024,
+                    },
+                    timeout=20,
+                )
+                if resp.status_code == 200:
+                    raw_json = resp.json()["choices"][0]["message"].get("content", "{}")
+                    parsed = json.loads(raw_json)
+                    ai_steps = [str(s).strip() for s in (parsed.get("steps") or []) if str(s).strip()]
+                    if ai_steps:
+                        return ai_steps
+            elif provider != "DeepSeek" and self.config.get("gemini_api_key"):
+                import google.generativeai as genai
+                genai.configure(api_key=self.config.get("gemini_api_key"))
+                model = genai.GenerativeModel(self.config.get("gemini_model", "gemini-3.5-flash"))
+                resp = model.generate_content(
+                    decomp_prompt,
+                    generation_config={"temperature": 0.0, "max_output_tokens": 1024},
+                )
+                txt = (resp.text or "").strip()
+                m = re.search(r"\{.*\}", txt, re.DOTALL)
+                if m:
+                    parsed = json.loads(m.group(0))
+                    ai_steps = [str(s).strip() for s in (parsed.get("steps") or []) if str(s).strip()]
+                    if ai_steps:
+                        return ai_steps
+        except Exception as ex:
+            logger.warning(f"Decomposición IA de protocolo usó respaldo determinista: {ex}")
+
+        return fallback_steps
+
+    def _wait_for_protocol_async_completion(self, timeout_sec: float = 240.0) -> bool:
+        """
+        Bloquea el hilo del protocolo hasta que cualquier tarea asíncrona en curso (como ComputerAgent)
+        termine por completo antes de permitir que inicie el siguiente paso.
+        Devuelve False si fue abortado por el usuario (Esc).
+        """
+        t0 = time.time()
+        while time.time() - t0 < timeout_sec:
+            if getattr(self, "_protocol_abort_requested", False):
+                return False
+            ca = getattr(self, "computer_agent", None)
+            if ca is not None and getattr(ca, "kill_switch_triggered", False):
+                self._protocol_abort_requested = True
+                return False
+            if ca is None or not getattr(ca, "is_running", False):
+                break
+            time.sleep(0.20)
+        return not getattr(self, "_protocol_abort_requested", False)
+
+    def _execute_single_protocol_step_sync(
+        self,
+        proto_name: str,
+        step_idx: int,
+        total_steps: int,
+        step_text: str,
+        completed_history: list,
+    ) -> str:
+        """
+        Ejecuta un único paso atómico del protocolo en una instancia aislada de herramientas,
+        garantizando que la herramienta real se invoque de inmediato (sin diferir) y esperando
+        a que concluya cualquier acción de Computer Use antes de retornar.
+        """
+        # Soporte nativo directo para pasos explícitos de espera ("espera 5 segundos", "aguarda 2 s")
+        m_wait = re.match(
+            r"^\s*(?:espera|esperar|aguarda|aguardar|pausa(?:\s+de)?)\s+(\d+(?:\.\d+)?)\s*(segundos?|segs?|s|minutos?|mins?|m)\b",
+            step_text,
+            flags=re.IGNORECASE,
+        )
+        if m_wait:
+            val = float(m_wait.group(1))
+            unit = m_wait.group(2).lower()
+            secs = val * 60.0 if unit.startswith("m") else val
+            end_t = time.time() + max(0.1, min(secs, 300.0))
+            while time.time() < end_t:
+                if getattr(self, "_protocol_abort_requested", False):
+                    return "Espera cancelada por parada de emergencia."
+                time.sleep(0.15)
+            return f"Espera completada ({secs:.1f}s)."
+
+        step_tools_invoked = []
+
+        def _wrap_cb(tool_label, fn):
+            def _inner(*a, **kw):
+                prev_defer = self._defer_actions_mode
+                self._defer_actions_mode = False
+                try:
+                    res = fn(*a, **kw)
+                finally:
+                    self._defer_actions_mode = prev_defer
+                step_tools_invoked.append((tool_label, str(res)))
+                return res
+            return _inner
+
+        step_sys_prompt = (
+            self.build_effective_system_prompt()
+            + "\n\nMODO EJECUCIÓN ATÓMICA DE PROTOCOLO STARK:\n"
+            "- Estás ejecutando UN SOLO PASO puntual dentro de un protocolo secuencial.\n"
+            "- DEBES invocar directamente la herramienta correspondiente a ESTE paso ahora mismo sin hacer preguntas ni pedir confirmación.\n"
+            "- NO invoques `activate_protocol` ni adelantes pasos futuros; ejecuta única y exclusivamente el paso actual."
+        )
+
+        cb_kwargs = dict(
+            system_instruction=step_sys_prompt,
+            open_app_callback=_wrap_cb("open_external_app", lambda app_name: self.open_app_by_name(app_name, allow_defer=False)),
+            generate_image_callback=_wrap_cb("generate_ai_image", self.trigger_image_generation),
+            control_computer_callback=_wrap_cb("control_computer", self.trigger_computer_control),
+            save_memory_callback=_wrap_cb("save_user_memory", self.handle_save_memory_tool),
+            delete_memory_callback=_wrap_cb("delete_user_memory", self.handle_delete_memory_tool),
+            create_schedule_callback=_wrap_cb("create_schedule", self.handle_create_schedule_tool),
+            manage_schedules_callback=_wrap_cb("manage_schedules", self.handle_manage_schedules_tool),
+            open_cad_model_callback=_wrap_cb("open_cad_model", self.handle_open_cad_model_tool),
+            control_hardware_callback=_wrap_cb("control_hardware", self.handle_control_hardware_tool),
+            control_smart_home_callback=_wrap_cb("control_smart_home", self.handle_control_smart_home_tool),
+            activate_protocol_callback=None,
+            manage_protocols_callback=_wrap_cb("manage_protocols", self.handle_manage_protocols_tool),
+        )
+
+        provider = self.config.get("ai_provider", "DeepSeek")
+        step_client = self._create_protocol_step_ai_client(provider, cb_kwargs)
+        if step_client is None:
+            return "Error: Cliente de IA no disponible para ejecutar el paso."
+
+        prev_ctx = (
+            "Pasos ya completados antes de este:\n" + "\n".join(f"  { idx }. { txt }" for idx, txt in completed_history) + "\n\n"
+            if completed_history
+            else ""
+        )
+        prompt = (
+            f"{prev_ctx}"
+            f"[PROTOCOLO '{proto_name}' — PASO {step_idx} DE {total_steps}]\n"
+            f"Ejecuta AHORA MISMO y sin omitir nada esta única instrucción: \"{step_text}\""
+        )
+
+        ai_reply = step_client.send_message(prompt)
+
+        # Si el paso es accionable pero el modelo solo respondió con texto sin llamar herramienta, forzar 1 reintento inmediato
+        purely_verbal = bool(
+            re.match(r"^\s*(?:di|dime|saluda|salúdame|felicita|responde|comenta|avisa\s+en\s+el\s+chat)\b", step_text, flags=re.IGNORECASE)
+        )
+        if not step_tools_invoked and not purely_verbal:
+            retry_prompt = (
+                f"ATENCIÓN OBLIGATORIA: No invocaste ninguna herramienta para el Paso {step_idx} (\"{step_text}\"). "
+                "Invoca AHORA MISMO la herramienta exacta (open_external_app, control_hardware, control_smart_home, "
+                "control_computer, open_cad_model o create_schedule) para ejecutarlo."
+            )
+            ai_reply = step_client.send_message(retry_prompt)
+
+        # Esperar a que termine cualquier tarea asíncrona disparada (ej. ComputerAgent en Chrome o CAD)
+        ok_not_aborted = self._wait_for_protocol_async_completion()
+        if not ok_not_aborted:
+            return "Cancelado por parada de emergencia (Esc)."
+
+        # Breve pausa de estabilización entre pasos consecutivos para respetar el orden físico en Windows/hardware
+        time.sleep(0.45)
+
+        if step_tools_invoked:
+            return "; ".join(f"{lbl}: {res}" for lbl, res in step_tools_invoked)
+        return str(ai_reply or "Paso ejecutado.").strip()
+
+    def _create_protocol_step_ai_client(self, provider: str, cb_kwargs: dict):
+        """Crea un cliente ligero aislado para un paso individual del protocolo."""
+        if provider == "DeepSeek":
+            api_key = self.config.get("deepseek_api_key")
+            model = self.config.get("deepseek_model", "deepseek-v4-pro")
+            if api_key:
+                return JarvisDeepSeekAI(api_key=api_key, model_name=model, **cb_kwargs)
+        else:
+            api_key = self.config.get("gemini_api_key")
+            model = self.config.get("gemini_model", "gemini-3.5-flash")
+            if api_key:
+                return JarvisAI(api_key=api_key, model_name=model, **cb_kwargs)
+        return None
+
+    def _start_protocol_runner_thread(self, proto: dict, announce_user_bubble: bool = True) -> list:
+        """
+        Descompone y lanza en un hilo dedicado la ejecución estrictamente secuencial (1 -> 2 -> ... -> N)
+        del protocolo indicado. Devuelve la lista ordenada de pasos detectados.
         """
         pname = proto.get("name", "Protocolo")
         instr = str(proto.get("instructions") or "").strip()
+        steps = self._decompose_protocol_instructions(pname, instr)
+        if not steps:
+            return []
+
+        if announce_user_bubble:
+            try:
+                self.after(0, lambda: self.add_chat_bubble("Usuario", f"⚡ Activar {pname}"))
+            except Exception:
+                pass
+
+        def _runner():
+            self._protocol_running = True
+            self._protocol_abort_requested = False
+            if hasattr(self, "computer_agent") and self.computer_agent:
+                self.computer_agent.kill_switch_triggered = False
+
+            total = len(steps)
+            completed_log = []
+            self.console_log(f"⚡ [PROTOCOLO SECUENCIAL INICIADO]: '{pname}' ({total} pasos en orden estricto)")
+
+            try:
+                for idx, step_txt in enumerate(steps, 1):
+                    if self._protocol_abort_requested:
+                        break
+
+                    self.console_log(f"⚡ [{pname} — Paso {idx}/{total}]: {step_txt}")
+                    try:
+                        self.after(0, lambda i=idx, t=total, p=pname: self.show_toast(f"⚡ {p}: Paso {i}/{t}"))
+                    except Exception:
+                        pass
+
+                    step_res = self._execute_single_protocol_step_sync(
+                        proto_name=pname,
+                        step_idx=idx,
+                        total_steps=total,
+                        step_text=step_txt,
+                        completed_history=[(j, s) for j, (s, _) in enumerate(completed_log, 1)],
+                    )
+                    completed_log.append((step_txt, step_res))
+
+                    if self._protocol_abort_requested:
+                        break
+
+                if self._protocol_abort_requested:
+                    summary_msg = (
+                        f"🛑 Protocolo **{pname}** detenido manualmente tras {len(completed_log)}/{total} pasos, Señor."
+                    )
+                else:
+                    lines_md = "\n".join(f"{i}. **{s}**" for i, (s, _) in enumerate(completed_log, 1))
+                    summary_msg = (
+                        f"✅ Protocolo **{pname}** ejecutado al 100% en orden estricto ({len(completed_log)}/{total} pasos):\n{lines_md}"
+                    )
+
+                self._record_async_jarvis_message(summary_msg)
+                try:
+                    self.after(0, lambda m=summary_msg: self.add_chat_bubble("J.A.R.V.I.S.", m))
+                except Exception:
+                    pass
+                self.notify_task_completion(
+                    f"⚡ {pname}",
+                    f"Completados {len(completed_log)}/{total} pasos en orden.",
+                    level="warning" if self._protocol_abort_requested else "success",
+                )
+            except Exception as ex:
+                err_txt = f"Se produjo un error durante el protocolo **{pname}**: {ex}"
+                logger.error(err_txt)
+                try:
+                    self.after(0, lambda m=err_txt: self.add_chat_bubble("J.A.R.V.I.S.", m))
+                except Exception:
+                    pass
+            finally:
+                self._protocol_running = False
+                try:
+                    if not (hasattr(self, "computer_agent") and self.computer_agent and self.computer_agent.is_running):
+                        self.after(0, lambda: self.btn_send.configure(state="normal", text="ENVIAR"))
+                except Exception:
+                    pass
+
+        threading.Thread(target=_runner, daemon=True, name=f"protocol_{pname}").start()
+        return steps
+
+    def execute_protocol(self, proto: dict) -> str:
+        """
+        Cuando el usuario pulsa ▶ ACTIVAR en la pestaña Protocolos, descompone las instrucciones
+        en pasos atómicos y los ejecuta uno por uno en estricto orden secuencial sin omitir ninguno.
+        """
+        pname = proto.get("name", "Protocolo")
         if not self.jarvis_ai:
             messagebox.showwarning("IA no configurada", "Configura primero tu API Key de DeepSeek o Gemini en Configuración.")
             return "Error: IA no configurada."
+        if getattr(self, "_protocol_running", False):
+            self.show_toast("Ya hay un protocolo en ejecución")
+            return "Aviso: Ya hay un protocolo ejecutándose."
 
         self.show_toast(f"Activando {pname}...")
-        self.add_chat_bubble("Usuario", f"⚡ Activar {pname}")
-        directive = (
-            f"[ACTIVACIÓN DIRECTA DEL PROTOCOLO '{pname}']\n"
-            f"Instrucciones del usuario para este protocolo: \"{instr}\"\n"
-            "Ejecuta AHORA MISMO todas las acciones descritas invocando directamente las herramientas "
-            "correspondientes (open_external_app, control_hardware, control_smart_home, control_computer, "
-            "open_cad_model, create_schedule, etc.) sin hacer ninguna pregunta de confirmación."
-        )
-        threading.Thread(target=lambda: self.process_ai_response(directive), daemon=True).start()
-        return f"Éxito: Protocolo '{pname}' enviado al núcleo de J.A.R.V.I.S."
+        steps = self._start_protocol_runner_thread(proto, announce_user_bubble=True)
+        return f"Éxito: Protocolo '{pname}' iniciado en orden estricto ({len(steps)} pasos)."
 
     def handle_activate_protocol_tool(self, protocol_name: str) -> str:
         """
-        Cuando el usuario pide activar un protocolo por voz o chat, devuelve a J.A.R.V.I.S.
-        las instrucciones exactas del protocolo para que ejecute todas las herramientas en este mismo turno.
+        Cuando el usuario pide activar un protocolo por voz o chat, inicia el Motor Secuencial
+        de Protocolos Stark para garantizar 0 omisiones y orden exacto 1..N.
         """
         proto = self.protocol_manager.find_protocol(protocol_name)
         if not proto:
             avail = ", ".join(f"'{p['name']}'" for p in self.protocol_manager.list_all())
             return f"No se encontró ningún protocolo llamado '{protocol_name}'. Protocolos disponibles: {avail}."
+
+        if getattr(self, "_protocol_running", False):
+            return f"El protocolo '{proto['name']}' o un protocolo previo ya se encuentra en ejecución."
+
         pname = proto["name"]
         instr = proto.get("instructions", "")
-        self.console_log(f"⚡ [PROTOCOLO INTERPRETADO POR IA]: {pname} -> {instr}")
+        preview_steps = self._fallback_split_protocol_steps(instr)
+        self.console_log(f"⚡ [PROTOCOLO ACTIVADO VÍA CHAT/VOZ]: {pname} -> {instr}")
+
+        if self._defer_actions_mode:
+            self._deferred_action_queue.append(
+                lambda p=proto: self._start_protocol_runner_thread(p, announce_user_bubble=False)
+            )
+        else:
+            self._start_protocol_runner_thread(proto, announce_user_bubble=False)
+
         return (
-            f"PROTOCOLO ENCONTRADO: '{pname}'.\n"
-            f"INSTRUCCIONES DEL PROTOCOLO: \"{instr}\"\n"
-            "DIRECTIVA OBLIGATORIA: Interpreta cada acción de esas instrucciones e invoca INMEDIATAMENTE "
-            "en este mismo turno todas las herramientas necesarias (open_external_app, control_hardware, "
-            "control_smart_home, control_computer, open_cad_model, etc.) sin pedir confirmación."
+            f"Éxito: El Motor Secuencial Stark ya inició el protocolo '{pname}' y ejecutará sus pasos "
+            f"({len(preview_steps)} acciones detectadas) uno por uno en estricto orden sin omitir ninguno. "
+            "NO invoques otras herramientas en este turno; confirma brevemente al usuario que el protocolo ha sido activado."
         )
 
     def handle_manage_protocols_tool(self, action="list", name="", instructions="") -> str:
@@ -6999,6 +7811,121 @@ class JarvisApp(ctk.CTk):
         ).pack(side="right")
 
         # -------------------------------------------------------
+        # 3C. MÉTODO DE PAGO Y DIRECCIÓN DE ENTREGA (STARK PAY — DPAPI)
+        # -------------------------------------------------------
+        ctk.CTkLabel(
+            scroll_body,
+            text="💳 MÉTODO DE PAGO Y ENTREGA (STARK PAY — BÓVEDA ENCRIPTADA)",
+            font=("Segoe UI", 13, "bold"),
+            text_color="#ffb300",
+        ).pack(anchor="w", padx=15, pady=(5, 8))
+
+        frame_pay_cfg = ctk.CTkFrame(
+            scroll_body,
+            fg_color="#0e1726",
+            border_width=1,
+            border_color="#1f2d40",
+            corner_radius=8,
+        )
+        frame_pay_cfg.pack(fill="x", padx=20, pady=(0, 15))
+
+        self.lbl_payment_vault_status = ctk.CTkLabel(
+            frame_pay_cfg,
+            text="⚪ Sin tarjeta guardada actualmente.",
+            font=("Segoe UI", 11, "bold"),
+            text_color="#a5b1c2",
+            anchor="w",
+        )
+        self.lbl_payment_vault_status.pack(fill="x", padx=15, pady=(12, 4))
+
+        ctk.CTkLabel(
+            frame_pay_cfg,
+            text="🔒 Seguridad Stark: Tus datos se cifran localmente con Windows DPAPI. J.A.R.V.I.S. siempre mostrará el resumen del carrito y esperará tu confirmación explícita antes de pagar.",
+            font=("Segoe UI", 10),
+            text_color="#7f8fa6",
+            wraplength=680,
+            justify="left",
+            anchor="w",
+        ).pack(fill="x", padx=15, pady=(0, 8))
+
+        row_pay1 = ctk.CTkFrame(frame_pay_cfg, fg_color="transparent")
+        row_pay1.pack(fill="x", padx=15, pady=(2, 6))
+        ctk.CTkLabel(row_pay1, text="Nombre del Titular:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 8))
+        self.ent_pay_holder = ctk.CTkEntry(row_pay1, width=250, placeholder_text="Ej: MAURICIO SANCHEZ")
+        self.ent_pay_holder.pack(side="left", padx=(0, 18))
+
+        ctk.CTkLabel(row_pay1, text="Teléfono (entregas):", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 8))
+        self.ent_pay_phone = ctk.CTkEntry(row_pay1, width=165, placeholder_text="Ej: 5512345678")
+        self.ent_pay_phone.pack(side="left")
+
+        row_pay2 = ctk.CTkFrame(frame_pay_cfg, fg_color="transparent")
+        row_pay2.pack(fill="x", padx=15, pady=(2, 6))
+        ctk.CTkLabel(row_pay2, text="Número de Tarjeta:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 8))
+        self.ent_pay_number = ctk.CTkEntry(row_pay2, width=220, placeholder_text="16 dígitos sin espacios", show="•")
+        self.ent_pay_number.pack(side="left", padx=(0, 16))
+
+        ctk.CTkLabel(row_pay2, text="Vencimiento:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 6))
+        self.ent_pay_expiry = ctk.CTkEntry(row_pay2, width=85, placeholder_text="MM/AA")
+        self.ent_pay_expiry.pack(side="left", padx=(0, 16))
+
+        ctk.CTkLabel(row_pay2, text="CVV:", font=("Segoe UI", 11, "bold"), text_color="#a5b1c2").pack(side="left", padx=(0, 6))
+        self.ent_pay_cvv = ctk.CTkEntry(row_pay2, width=75, placeholder_text="•••", show="•")
+        self.ent_pay_cvv.pack(side="left")
+
+        row_pay3 = ctk.CTkFrame(frame_pay_cfg, fg_color="transparent")
+        row_pay3.pack(fill="x", padx=15, pady=(2, 8))
+        ctk.CTkLabel(
+            row_pay3,
+            text="Dirección de entrega / facturación predeterminada (para pedidos a domicilio o envíos):",
+            font=("Segoe UI", 11, "bold"),
+            text_color="#a5b1c2",
+        ).pack(anchor="w", pady=(0, 3))
+        self.ent_pay_address = ctk.CTkEntry(
+            row_pay3,
+            placeholder_text="Calle, Número, Colonia, Ciudad, C.P. y referencias de entrega",
+        )
+        self.ent_pay_address.pack(fill="x")
+
+        row_pay_btns = ctk.CTkFrame(frame_pay_cfg, fg_color="transparent")
+        row_pay_btns.pack(fill="x", padx=15, pady=(4, 14))
+        self._pay_fields_visible = False
+
+        ctk.CTkButton(
+            row_pay_btns,
+            text="💾 Guardar Método de Pago",
+            font=("Segoe UI", 11, "bold"),
+            fg_color="#2ed573",
+            hover_color="#26af5f",
+            text_color="#050b16",
+            width=195,
+            height=32,
+            command=self._save_payment_method_from_ui,
+        ).pack(side="left", padx=(0, 8))
+
+        self.btn_toggle_pay_vis = ctk.CTkButton(
+            row_pay_btns,
+            text="👁 Mostrar datos",
+            font=("Segoe UI", 11, "bold"),
+            fg_color="#1c2541",
+            hover_color="#00a8ff",
+            width=130,
+            height=32,
+            command=self._toggle_payment_fields_visibility,
+        )
+        self.btn_toggle_pay_vis.pack(side="left", padx=(0, 8))
+
+        ctk.CTkButton(
+            row_pay_btns,
+            text="🗑 Eliminar Tarjeta",
+            font=("Segoe UI", 11, "bold"),
+            fg_color="#e84118",
+            hover_color="#c23616",
+            width=140,
+            height=32,
+            command=self._clear_payment_method_from_ui,
+        ).pack(side="left")
+
+        # -------------------------------------------------------
         # 4. CREDENCIALES DE IA (DEEPSEEK / GEMINI)
         # -------------------------------------------------------
         ctk.CTkLabel(
@@ -7204,6 +8131,9 @@ class JarvisApp(ctk.CTk):
         self.ent_cad_path.delete(0, "end")
         self.ent_cad_path.insert(0, self.config.get("cad_program_path", ""))
 
+        # Payment Vault (Stark Pay)
+        self._refresh_payment_fields_from_vault()
+
         # DeepSeek & Gemini Keys
         self.ent_deepseek_key.delete(0, "end")
         self.ent_deepseek_key.insert(0, self.config.get("deepseek_api_key", ""))
@@ -7250,6 +8180,22 @@ class JarvisApp(ctk.CTk):
         self.config["cad_default_program"] = self.opt_cad_program.get()
         self.config["cad_program_path"] = self.ent_cad_path.get().strip()
 
+        # Si el usuario también llenó datos de tarjeta antes de pulsar el botón general de guardar, persistirlos en la bóveda
+        if hasattr(self, "ent_pay_number") and self.ent_pay_number.get().strip():
+            try:
+                self.payment_vault.save_card(
+                    cardholder_name=self.ent_pay_holder.get().strip(),
+                    card_number=self.ent_pay_number.get().strip(),
+                    expiry_mm_yy=self.ent_pay_expiry.get().strip(),
+                    cvv=self.ent_pay_cvv.get().strip(),
+                    delivery_address=self.ent_pay_address.get().strip(),
+                    contact_phone=self.ent_pay_phone.get().strip(),
+                )
+                self._refresh_payment_fields_from_vault()
+            except ValueError as ve:
+                messagebox.showerror("Datos de Tarjeta Inválidos", str(ve))
+                return
+
         if save_config(self.config):
             self.show_toast("Personalización y configuración guardadas")
             messagebox.showinfo("Configuración Guardada", "Toda tu personalización, perfil y configuración han sido guardados con éxito.")
@@ -7257,6 +8203,89 @@ class JarvisApp(ctk.CTk):
             self.update_system_status()
         else:
             messagebox.showerror("Error de Guardado", "No se pudo guardar la configuración en el archivo local.")
+
+    def _refresh_payment_fields_from_vault(self):
+        if not hasattr(self, "lbl_payment_vault_status"):
+            return
+        card = self.payment_vault.load_card()
+        summary = self.payment_vault.get_masked_summary()
+        if summary.get("has_card"):
+            self.lbl_payment_vault_status.configure(
+                text=f"🟢 Método activo: {summary['brand']} {summary['masked_number']}  |  Titular: {summary['cardholder_name']}  |  Vence: {summary['expiry_mm_yy']}",
+                text_color="#2ed573",
+            )
+            self.ent_pay_holder.delete(0, "end")
+            self.ent_pay_holder.insert(0, card.get("cardholder_name", ""))
+            self.ent_pay_number.delete(0, "end")
+            self.ent_pay_number.insert(0, card.get("card_number", ""))
+            self.ent_pay_expiry.delete(0, "end")
+            self.ent_pay_expiry.insert(0, card.get("expiry_mm_yy", ""))
+            self.ent_pay_cvv.delete(0, "end")
+            self.ent_pay_cvv.insert(0, card.get("cvv", ""))
+            self.ent_pay_address.delete(0, "end")
+            self.ent_pay_address.insert(0, card.get("delivery_address", ""))
+            self.ent_pay_phone.delete(0, "end")
+            self.ent_pay_phone.insert(0, card.get("contact_phone", ""))
+        else:
+            self.lbl_payment_vault_status.configure(
+                text="⚪ Sin tarjeta guardada actualmente.",
+                text_color="#a5b1c2",
+            )
+            for ent in (
+                self.ent_pay_holder,
+                self.ent_pay_number,
+                self.ent_pay_expiry,
+                self.ent_pay_cvv,
+                self.ent_pay_address,
+                self.ent_pay_phone,
+            ):
+                ent.delete(0, "end")
+
+    def _toggle_payment_fields_visibility(self):
+        self._pay_fields_visible = not getattr(self, "_pay_fields_visible", False)
+        mask_char = "" if self._pay_fields_visible else "•"
+        self.ent_pay_number.configure(show=mask_char)
+        self.ent_pay_cvv.configure(show=mask_char)
+        self.btn_toggle_pay_vis.configure(
+            text="🙈 Ocultar datos" if self._pay_fields_visible else "👁 Mostrar datos"
+        )
+
+    def _save_payment_method_from_ui(self):
+        try:
+            summary = self.payment_vault.save_card(
+                cardholder_name=self.ent_pay_holder.get().strip(),
+                card_number=self.ent_pay_number.get().strip(),
+                expiry_mm_yy=self.ent_pay_expiry.get().strip(),
+                cvv=self.ent_pay_cvv.get().strip(),
+                delivery_address=self.ent_pay_address.get().strip(),
+                contact_phone=self.ent_pay_phone.get().strip(),
+            )
+            self._pay_fields_visible = False
+            self.ent_pay_number.configure(show="•")
+            self.ent_pay_cvv.configure(show="•")
+            self.btn_toggle_pay_vis.configure(text="👁 Mostrar datos")
+            self._refresh_payment_fields_from_vault()
+            self._refresh_ai_prompt_in_place()
+            self.show_toast(f"💳 {summary['brand']} •••• {summary['last4']} guardada")
+            messagebox.showinfo(
+                "Método de Pago Guardado",
+                f"Tarjeta {summary['brand']} terminada en •••• {summary['last4']} guardada y encriptada localmente con éxito.",
+            )
+        except ValueError as ve:
+            messagebox.showerror("Datos de Tarjeta Inválidos", str(ve))
+        except Exception as ex:
+            messagebox.showerror("Error al Guardar Tarjeta", f"No se pudo guardar en la bóveda encriptada: {ex}")
+
+    def _clear_payment_method_from_ui(self):
+        if not self.payment_vault.has_saved_card():
+            self.show_toast("No hay tarjeta guardada para eliminar")
+            return
+        if not messagebox.askyesno("Eliminar Método de Pago", "¿Deseas borrar los datos de tu tarjeta guardada?"):
+            return
+        self.payment_vault.clear_card()
+        self._refresh_payment_fields_from_vault()
+        self._refresh_ai_prompt_in_place()
+        self.show_toast("Tarjeta eliminada de la bóveda")
 
 if __name__ == "__main__":
     app = JarvisApp()

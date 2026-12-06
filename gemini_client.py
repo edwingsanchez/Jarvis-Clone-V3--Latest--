@@ -56,7 +56,7 @@ class JarvisAI:
         
         # Define tool functions inside the class to capture self context
         def control_computer(task_description: str, target_app: str = "") -> str:
-            """Permite a J.A.R.V.I.S. tomar el control autónomo de la computadora (mouse, teclado y visión de pantalla) para interactuar con programas autorizados en la Central de Aplicaciones, INCLUYENDO abrir y usar 'Image to model (CAD)' cuando el usuario pida crear o diseñar un modelo CAD / pieza mecánica (ej. soporte de celular a partir de un boceto, dibujo a crayón, blueprint o descripción). NO invoques esta herramienta si la petición es ambigua y falta un dato personal esencial; haz UNA sola pregunta breve primero y, tras la respuesta del usuario, ejecuta de inmediato.
+            """Permite a J.A.R.V.I.S. tomar el control autónomo de la computadora (mouse, teclado y visión de pantalla) para interactuar con programas autorizados en la Central de Aplicaciones, incluyendo 'Image to model (CAD)' y compras/pedidos en 'Chrome'. REGLA DE ESPECIFICIDAD: Si piden una compra genérica ('compra una pizza'), NO invoques esta herramienta aún y pregunta por chat qué tipo desea; si ya es específica ('pide una pizza de peperoni'), invócala DE INMEDIATO sin preguntar nada previo para armar el carrito y pausar en el resumen de confirmación.
             
             Args:
                 task_description: Descripción detallada de la tarea a realizar en la computadora.
@@ -175,7 +175,7 @@ class JarvisAI:
             return "Error: Callback de apertura de modelos CAD no configurado."
 
         def activate_protocol(protocol_name: str) -> str:
-            """Obtiene las instrucciones del Protocolo Stark indicado (ej. 'Protocolo de Navidad') para que ejecutes inmediatamente todas sus acciones en este mismo turno usando tus herramientas."""
+            """Inicia la ejecución secuencial automática del Protocolo Stark indicado (ej. 'Protocolo de Navidad'). El motor interno ejecuta cada paso en orden estricto; tras llamarla, solo confirma brevemente la activación al usuario."""
             self._tool_called_in_turn = True
             if self.activate_protocol_callback:
                 return self.activate_protocol_callback(protocol_name)

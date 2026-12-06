@@ -60,7 +60,7 @@ class JarvisDeepSeekAI:
                 "type": "function",
                 "function": {
                     "name": "control_computer",
-                    "description": "Permite a J.A.R.V.I.S. tomar el control autónomo de la computadora (mouse, teclado y visión de pantalla) para usar programas autorizados en la Central de Aplicaciones, INCLUYENDO abrir y usar la aplicación 'Image to model (CAD)' cuando el usuario pida crear o diseñar un modelo CAD / pieza mecánica (ej. soporte de celular, carcasa, soporte, a partir de un boceto, dibujo a crayón, blueprint o descripción). IMPORTANTE: NO invoques esta herramienta si la petición del usuario es demasiado ambigua y le falta un dato personal esencial; en ese caso haz UNA sola pregunta breve primero. En cuanto el usuario responda o si la orden ya tiene objetivo claro, invócala de inmediato sin preguntar nada más.",
+                    "description": "Permite a J.A.R.V.I.S. tomar el control autónomo de la computadora (mouse, teclado y visión de pantalla) para usar programas autorizados en la Central de Aplicaciones, incluyendo 'Image to model (CAD)' y compras/pedidos en línea en 'Chrome'. REGLA DE ESPECIFICIDAD EN COMPRAS: 1) Si el usuario hace una orden genérica sin tipo/variedad (ej. 'compra una pizza', 'pide comida'), PROHIBIDO invocar esta herramienta todavía: pregúntale primero por chat qué tipo desea. 2) Si el usuario YA especificó qué quiere (ej. 'Jarvis pide una pizza de peperoni', 'compra un cable USB-C'), invócala DE INMEDIATO sin preguntas previas para que arme el carrito y muestre el resumen de confirmación antes de pagar.",
                     "parameters": {
                         "type": "object",
                         "properties": {
@@ -261,7 +261,7 @@ class JarvisDeepSeekAI:
                 "type": "function",
                 "function": {
                     "name": "activate_protocol",
-                    "description": "Obtiene las instrucciones de un Protocolo Stark personalizado (ej. 'Protocolo de Navidad', 'Modo Taller Stark') para que ejecutes inmediatamente todas sus acciones en este mismo turno usando tus herramientas (open_external_app, control_hardware, control_smart_home, control_computer, etc.).",
+                    "description": "Inicia la ejecución secuencial automática de un Protocolo Stark personalizado (ej. 'Protocolo de Navidad', 'Modo Taller Stark'). El motor interno ejecuta todos sus pasos uno por uno en orden estricto; tras llamarla, solo confirma brevemente la activación al usuario sin invocar herramientas duplicadas.",
                     "parameters": {
                         "type": "object",
                         "properties": {

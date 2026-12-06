@@ -66,13 +66,21 @@ except ImportError:
 
 logger = logging.getLogger("computer_controller")
 
-# Tiempos ágiles sin pausas muertas
-POST_ACTION_DELAY = 0.38
-UIA_POST_ACTION_DELAY = 0.20
-BURST_INTER_STEP_DELAY = 0.07
+# Tiempos calibrados con estabilización adaptativa de menús y ventanas nuevas
+POST_ACTION_DELAY = 0.44
+UIA_POST_ACTION_DELAY = 0.36
+WINDOW_SPAWN_SETTLE_DELAY = 0.58
+BURST_INTER_STEP_DELAY = 0.09
 MAX_RETRY_PER_ACTION = 3
 MAX_BURST_ACTIONS = 5
 PYAUTOGUI_PAUSE = 0.02
+
+MENU_OR_WINDOW_KEYWORDS = (
+    "incognito", "incógnito", "inprivate", "nueva ventana", "new window",
+    "nueva pestaña", "new tab", "personaliza y controla", "customize and control",
+    "menú", "menu", "archivo", "file", "configuración", "settings", "opciones",
+    "más herramientas", "more tools", "abrir", "open", "⋮", "≡",
+)
 
 RISKY_PATTERNS = [
     "del ", "rmdir", "format ", "regedit", "shutdown", "taskkill",
@@ -235,6 +243,13 @@ class SystemAction:
         if act in ("finish", "done"):
             msg = p.get("message") or p.get("summary") or "Completado"
             return f"Finalizar tarea — {msg}"
+        if act == "pause_for_checkout_confirmation":
+            items = p.get("items_summary") or p.get("summary") or "Carrito listo"
+            tot = p.get("total_amount") or p.get("subtotal_or_total") or "Por confirmar"
+            return f"Pausa de Carrito Stark Pay — {items} ({tot})"
+        if act == "fill_saved_payment_field":
+            fld = p.get("field", "card_number")
+            return f"Autocompletar campo cifrado Stark Pay: [{fld}]"
         return f"Acción: {act} - {p}"
 
 
@@ -271,11 +286,22 @@ class ComputerAgent:
     - Pulso HUD Stark cian en cada clic
     """
 
-    def __init__(self, config, console_log_callback=None, confirmation_callback=None, open_app_callback=None):
+    def __init__(
+        self,
+        config,
+        console_log_callback=None,
+        confirmation_callback=None,
+        open_app_callback=None,
+        payment_field_provider=None,
+        payment_summary_provider=None,
+    ):
         self.config = config
         self.console_log_callback = console_log_callback
         self.confirmation_callback = confirmation_callback
         self.open_app_callback = open_app_callback
+        self.payment_field_provider = payment_field_provider
+        self.payment_summary_provider = payment_summary_provider
+        self._checkout_authorized = False
 
         self.is_running = False
         self.kill_switch_triggered = False
@@ -781,7 +807,12 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
 - ÚNICAMENTE tienes permiso para abrir o usar programas autorizados en la Central de Aplicaciones: [{apps_allowed_str}].
 - PROHIBIDO usar `Win + R`, `cmd`, `powershell` o abrir programas no autorizados. Si piden un programa no autorizado, responde `action_type: "finish"` denegando el acceso por protocolo Stark.
 
-### REGLAS DE ALTO RENDIMIENTO (SET-OF-MARKS + ENCADENAMIENTO EN RÁFAGA):
+### REGLAS DE ALTO RENDIMIENTO (ANTI-REPETICIÓN + SET-OF-MARKS + ENCADENAMIENTO):
+0. VERIFICACIÓN OBLIGATORIA DE META YA CUMPLIDA (PROHIBIDO REPETIR APERTURAS):
+   - ANTES de planear cualquier clic o atajo, revisa `Ventana activa`, la imagen actual y `HISTORIAL RECIENTE`.
+   - Si el usuario pidió abrir algo (por ejemplo: una **ventana de incógnito**, una nueva pestaña, un menú o una aplicación) y en la captura o título de ventana YA se observa abierta (ej. fondo oscuro de incógnito, insignia `"Incógnito"`, título con `"incógnito"` / `"InPrivate"` o la ventana objetivo ya en primer plano), responde **DE INMEDIATO** `"action_type": "finish"` confirmando el éxito.
+   - **JAMÁS** vuelvas a pulsar `"Personaliza y controla Google Chrome"` (`⋮`) ni `"Nueva ventana de incógnito"` ni el mismo botón de apertura si en el historial reciente ya hiciste clic en esa opción y la pantalla/ventana ya cambió.
+
 1. ETIQUETAS `[#ID]` (PRIORIDAD ABSOLUTA — CERO ERROR DE COORDENADAS):
    - Mira las etiquetas `[#ID]` en la imagen y en la lista inferior.
    - Para hacer clic en cualquier botón, pestaña o elemento etiquetado `[#ID]`: usa `"action_type": "uia_click"` con `{{"element_id": ID}}`.
@@ -791,7 +822,7 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
 2. ENCADENAMIENTO DE ACCIONES (`"actions": [...]` — FLUIDEZ HUMANA):
    - Cuando veas varios pasos claros y visibles en la MISMA pantalla (por ejemplo: llenar 2 o 3 campos de un formulario y pulsar el botón de crear/buscar, o hacer clic en una barra + escribir + Enter), devuelve **una ráfaga ordenada de hasta {MAX_BURST_ACTIONS} acciones** dentro del arreglo `"actions"`.
    - El motor deslizará el cursor en curva continua de un control al siguiente sin pausas muertas.
-   - NO encadenes acciones que dependan de ver una página nueva que aún no ha cargado; detén la ráfaga justo en la acción que dispara la carga para observar la nueva pantalla en el siguiente ciclo.
+   - **IMPORTANTE EN MENÚS DESPLEGABLES Y VENTANAS NUEVAS**: Cuando hagas clic en un botón de menú (como `⋮` en Chrome, `Archivo`, `Menú`) o en una opción que abre una ventana nueva (como `Nueva ventana de incógnito`), pon **ESA ÚNICA ACCIÓN** en `"actions"` y detén ahí la ráfaga para observar el menú desplegado o la nueva ventana ya cargada en el siguiente ciclo.
 
 3. USO DE 'Image to model (CAD)':
    - En `'NÚCLEO CAD PARAMÉTRICO'`, puedes encadenar en un solo turno:
@@ -801,9 +832,12 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
      4) Pulsar el botón turquesa **`'Crear Modelo CAD'`**.
    - Mientras diga `'PROCESANDO CAD...'`, usa `"action_type": "wait"` con `{{"seconds": 7.0}}` hasta ver `'Estado: ✅ ¡Listo!'`. NO cierres la ventana al terminar; emite `"finish"`.
 
-4. CONTENIDO RICO Y SEGURIDAD:
+4. COMPRAS, PEDIDOS A DOMICILIO Y PAGO SEGURO STARK PAY:
+   - {"MODO FASE 2 — COMPRA YA CONFIRMADA POR EL USUARIO: Tienes autorización expresa para completar el pago ahora mismo. Usa `\"action_type\": \"fill_saved_payment_field\"` indicando `\"element_id\"` (o `x, y`) y `\"field\"` (`\"cardholder_name\"`, `\"card_number\"`, `\"expiry\"`, `\"expiry_month\"`, `\"expiry_year\"`, `\"cvv\"`, `\"address\"` o `\"phone\"`) para rellenar de forma cifrada cada campo de la tarjeta/dirección y pulsar el botón final de pagar/ordenar. Una vez enviado el pedido, emite `\"finish\"`." if self._checkout_authorized else "MODO FASE 1 — PREPARACIÓN DE CARRITO (SIN COBRO AÚN): Si el objetivo es pedir comida o comprar un producto (ej. pedir una pizza de pepperoni), busca el producto, agrégalo al carrito, llena dirección/teléfono si hace falta (`\"fill_saved_payment_field\"` con `field: \"address\"` o `\"phone\"` sí está permitido) y avanza hasta la pantalla de **Carrito / Resumen del Pedido / Checkout**. **ESTÁ ESTRICTAMENTE PROHIBIDO** ingresar datos de tarjeta o pulsar botones finales de pago ('Pagar ahora', 'Realizar pedido', 'Finalizar compra', 'Place order') en esta fase. En cuanto tengas el carrito listo con el resumen visible, emite `\"action_type\": \"pause_for_checkout_confirmation\"` rellenando en `params`: `\"store_name\"`, `\"items_summary\"` (productos, tamaño, cantidad) y `\"total_amount\"` (precio total visible)."}
+
+5. CONTENIDO RICO Y SEGURIDAD:
    - Si piden redactar o investigar texto, escribe el contenido completo y bien desarrollado en `params.text`.
-   - Marca `"is_risky": true` si implica borrar archivos, `Alt+F4` con cambios sin guardar o pagos reales.
+   - Marca `"is_risky": true` solo si implica borrar archivos del sistema o `Alt+F4` con cambios sin guardar (para compras usa siempre `pause_for_checkout_confirmation` en Fase 1).
 
 ### ENTORNO ACTUAL:
 - Ventana activa: "{capture.window_title}" | Resolución física: {capture.screen_width}x{capture.screen_height} px
@@ -824,9 +858,13 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
   "thought": "Razonamiento conciso indicando qué [#ID] o secuencia en ráfaga ejecutarás ahora",
   "actions": [
     {{
-      "action_type": "uia_click | uia_write | open_authorized_app | click | double_click | right_click | move | drag | write_text | hotkey | press_key | scroll | wait | finish",
+      "action_type": "uia_click | uia_write | fill_saved_payment_field | pause_for_checkout_confirmation | open_authorized_app | click | double_click | right_click | move | drag | write_text | hotkey | press_key | scroll | wait | finish",
       "params": {{
         "element_id": 0,
+        "field": "card_number",
+        "store_name": "",
+        "items_summary": "",
+        "total_amount": "",
         "clear_first": false,
         "double": false,
         "app_name": "",
@@ -960,6 +998,10 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
             params["y"] = uia_el["y"]
             if act_type == "click":
                 act_type = "uia_click"
+        elif act_type == "fill_saved_payment_field":
+            if "x" in params and "y" in params:
+                params["x"] = self._map_coord(params["x"], capture.origin_x, capture.width)
+                params["y"] = self._map_coord(params["y"], capture.origin_y, capture.height)
         elif act_type in ("uia_click", "uia_write"):
             if "x" in params and "y" in params:
                 params["x"] = self._map_coord(params["x"], capture.origin_x, capture.width)
@@ -1177,8 +1219,38 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
             ename = p.get("element_name") or (el["name"] if el else f"#{eid}")
             button = str(p.get("button", "left")).lower()
             clicks = 2 if bool(p.get("double", False)) else 1
-            self.motion.click_at(x, y, button=button, clicks=clicks, fast_mode=True, check_abort=self.check_or_raise)
+            use_fast = bool(p.get("_fast_burst", False))
+            self.motion.click_at(x, y, button=button, clicks=clicks, fast_mode=use_fast, check_abort=self.check_or_raise)
             return f"Clic fluido [#{eid} '{ename}'] en ({x}, {y})"
+
+        if act == "fill_saved_payment_field":
+            fld = str(p.get("field") or "card_number").strip().lower()
+            is_card_secret = fld not in ("address", "delivery_address", "direccion", "dirección", "phone", "contact_phone", "telefono", "teléfono")
+            if is_card_secret and not self._checkout_authorized:
+                raise PermissionError(
+                    "Bloqueo Stark Pay: No se permite rellenar datos de tarjeta antes de que el usuario confirme el carrito en el chat."
+                )
+            if not self.payment_field_provider:
+                raise RuntimeError("No hay proveedor de bóveda de pago configurado.")
+
+            secret_val, safe_label = self.payment_field_provider(fld)
+            if not secret_val:
+                return f"Campo '{fld}' vacío en Configuración (omitido)."
+
+            eid = int(p.get("element_id", 0) or 0)
+            el = self._current_uia_map.get(eid)
+            cur_x, cur_y = self.motion.get_cursor_pos()
+            tx = p.get("x", el["x"] if el else cur_x)
+            ty = p.get("y", el["y"] if el else cur_y)
+            x, y = _clamp_xy(tx, ty)
+
+            self.motion.click_at(x, y, button="left", clicks=1, fast_mode=False, check_abort=self.check_or_raise)
+            self.wait_interruptible(0.05)
+            if bool(p.get("clear_first", True)):
+                pyautogui.hotkey("ctrl", "a", _pause=False)
+                self.wait_interruptible(0.03)
+            self.write_text_safe(secret_val, press_enter=bool(p.get("press_enter", False)))
+            return f"💳 Campo seguro Stark Pay completado: {safe_label} en ({x}, {y})"
 
         if act == "uia_write":
             eid = int(p.get("element_id", 0) or 0)
@@ -1291,16 +1363,141 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
 
         return f"Acción desconocida '{act}' ignorada."
 
+    # ---------------- Estabilización Adaptativa y Anti-Repetición ----------------
+
+    @staticmethod
+    def _is_window_or_menu_spawner(action: SystemAction) -> bool:
+        act = (action.action_type or "").lower().strip()
+        if act in ("open_authorized_app", "open_app"):
+            return True
+        p = action.params or {}
+        if act == "hotkey":
+            keys = p.get("keys", [])
+            if isinstance(keys, str):
+                keys = [k.strip().lower() for k in keys.split("+")]
+            else:
+                keys = [str(k).strip().lower() for k in keys]
+            if any(k in ("ctrl", "alt", "n", "t", "o") for k in keys):
+                return True
+        combined_txt = f"{p.get('element_name', '')} {action.expected_outcome or ''}".lower()
+        return any(kw in combined_txt for kw in MENU_OR_WINDOW_KEYWORDS)
+
+    @staticmethod
+    def _window_spawn_signature(action: SystemAction) -> str:
+        """Devuelve una firma canónica si la acción abre explícitamente una ventana/pestaña nueva (ej. Incógnito)."""
+        act = (action.action_type or "").lower().strip()
+        p = action.params or {}
+        ename = str(p.get("element_name") or "").strip().lower()
+        outcome = str(action.expected_outcome or "").strip().lower()
+        combined = f"{ename} {outcome}"
+
+        spawn_terms = (
+            "incógnito", "incognito", "inprivate",
+            "nueva ventana", "new window",
+            "nueva pestaña", "new tab",
+        )
+        for term in spawn_terms:
+            if term in combined:
+                if "inc" in term or "inprivate" in term:
+                    return "spawn:incognito_window"
+                if "ventana" in term or "window" in term:
+                    return "spawn:new_window"
+                return "spawn:new_tab"
+
+        if act == "hotkey":
+            keys = p.get("keys", [])
+            if isinstance(keys, str):
+                norm = "+".join(sorted(k.strip().lower() for k in keys.split("+") if k.strip()))
+            else:
+                norm = "+".join(sorted(str(k).strip().lower() for k in keys if str(k).strip()))
+            if norm in ("ctrl+n+shift", "ctrl+p+shift"):
+                return "spawn:incognito_window"
+            if norm == "ctrl+n":
+                return "spawn:new_window"
+            if norm == "ctrl+t":
+                return "spawn:new_tab"
+        return ""
+
+    def _wait_for_ui_settle(
+        self,
+        pre_capture: CaptureInfo,
+        last_action: Optional[SystemAction],
+        used_uia: bool,
+    ) -> CaptureInfo:
+        """
+        Espera adaptativa post-acción: da tiempo real a que menús desplegables o ventanas nuevas
+        (como Chrome Incógnito) terminen su animación de apertura antes de capturar el estado.
+        """
+        is_spawner = self._is_window_or_menu_spawner(last_action) if last_action else False
+        if is_spawner:
+            base_wait = WINDOW_SPAWN_SETTLE_DELAY
+        elif used_uia:
+            base_wait = UIA_POST_ACTION_DELAY
+        else:
+            base_wait = POST_ACTION_DELAY
+
+        self.wait_interruptible(base_wait)
+        snap = self.capture_screen_info()
+
+        # Si la acción abre menú/ventana o el título cambió, esperar a que cese la animación de apertura
+        max_extra_polls = 3 if is_spawner else 1
+        for _ in range(max_extra_polls):
+            self.wait_interruptible(0.22)
+            next_snap = self.capture_screen_info()
+            anim_delta, _ = SetOfMarksAnnotator.compute_screen_delta(snap.image, next_snap.image)
+            title_still_shifting = next_snap.window_title != snap.window_title
+            snap = next_snap
+            if anim_delta < 0.28 and not title_still_shifting:
+                break
+
+        return snap
+
+    @staticmethod
+    def _is_premature_final_pay_action(action: SystemAction) -> bool:
+        """
+        Detecta si el agente intenta ingresar datos de tarjeta o pulsar el botón final de pago
+        antes de haber obtenido la confirmación explícita del usuario en el chat.
+        """
+        act = (action.action_type or "").lower().strip()
+        p = action.params or {}
+        if act == "fill_saved_payment_field":
+            fld = str(p.get("field") or "card_number").strip().lower()
+            if fld not in ("address", "delivery_address", "direccion", "dirección", "phone", "contact_phone", "telefono", "teléfono"):
+                return True
+            return False
+
+        if act in ("uia_click", "click", "double_click"):
+            ename = str(p.get("element_name") or "").strip().lower()
+            outcome = str(action.expected_outcome or "").strip().lower()
+            combined = f"{ename} {outcome}"
+            final_pay_phrases = (
+                "pagar ahora", "realizar pedido", "finalizar compra", "confirmar pago",
+                "confirmar pedido", "comprar ahora", "place order", "pay now",
+                "complete purchase", "hacer pedido", "completar pedido",
+            )
+            return any(fp in combined for fp in final_pay_phrases)
+        return False
+
     # ---------------- Ciclo Autónomo Pro (1 Llamada + Action Chaining) ----------------
 
-    def run_task(self, task_description, target_app="", max_steps=20, on_step_callback=None, on_finish_callback=None):
+    def run_task(
+        self,
+        task_description,
+        target_app="",
+        max_steps=20,
+        on_step_callback=None,
+        on_finish_callback=None,
+        checkout_authorized: bool = False,
+        on_checkout_pause_callback=None,
+    ):
         """
         Ejecuta el ciclo autónomo optimizado de Computer Use Pro:
         Captura + UIA + Set-of-Marks [#ID] -> 1 sola llamada IA (valida previo + genera ráfaga) ->
-        Deslizamiento curvo 220 FPS + Tecleo Unicode + HUD cian -> Delta visual instantáneo (<3 ms).
+        Deslizamiento curvo Ease-Out 220 FPS + Tecleo Unicode + HUD cian -> Estabilización adaptativa.
         """
         self.is_running = True
         self.kill_switch_triggered = False
+        self._checkout_authorized = bool(checkout_authorized)
         self.start_esc_monitor()
 
         screen_w, screen_h = pyautogui.size()
@@ -1311,12 +1508,15 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
         self._print_start_banner(task_description, target_app, screen_w, screen_h)
 
         action_history: List[Dict[str, Any]] = []
+        completed_spawn_signatures: set = set()
         consecutive_stalls = 0
         last_step_telemetry = ""
         last_verification_failed = False
         last_failure_reason = ""
         final_summary = ""
         had_error = False
+        paused_for_checkout = False
+        checkout_payload: Optional[Dict[str, Any]] = None
 
         try:
             self.wait_interruptible(0.25)
@@ -1370,7 +1570,9 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
                 finished_task = False
                 aborted_by_security = False
                 executed_summaries = []
+                executed_actions_objs: List[SystemAction] = []
                 last_used_uia = True
+                is_multi_burst = len(plan.actions) > 1
 
                 for b_idx, action in enumerate(plan.actions):
                     self.check_or_raise()
@@ -1388,6 +1590,49 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
                             or plan.thought
                             or "Meta cumplida con éxito."
                         )
+                        finished_task = True
+                        break
+
+                    # Pausa de Carrito Stark Pay (explícita o por intento prematuro de cobro en Fase 1)
+                    if action.action_type == "pause_for_checkout_confirmation" or (
+                        not self._checkout_authorized and self._is_premature_final_pay_action(action)
+                    ):
+                        p_chk = action.params or {}
+                        checkout_payload = {
+                            "store_name": str(p_chk.get("store_name") or pre_capture.window_title or target_app or "Tienda en línea").strip(),
+                            "items_summary": str(
+                                p_chk.get("items_summary")
+                                or p_chk.get("summary")
+                                or p_chk.get("message")
+                                or task_description
+                            ).strip(),
+                            "total_amount": str(
+                                p_chk.get("total_amount")
+                                or p_chk.get("subtotal_or_total")
+                                or "Ver total en pantalla de checkout"
+                            ).strip(),
+                            "window_title": pre_capture.window_title,
+                            "original_goal": task_description,
+                            "target_app": target_app,
+                        }
+                        final_summary = (
+                            f"Carrito preparado en {checkout_payload['store_name']}: "
+                            f"{checkout_payload['items_summary']} — Total: {checkout_payload['total_amount']}. "
+                            "Esperando su confirmación en el chat."
+                        )
+                        self.log_terminal(f"🛒 {final_summary}", level="status")
+                        paused_for_checkout = True
+                        finished_task = True
+                        break
+
+                    # Escudo determinista anti-repetición: evita abrir 2 o 3 veces la misma ventana (ej. Incógnito)
+                    spawn_sig = self._window_spawn_signature(action)
+                    if spawn_sig and spawn_sig in completed_spawn_signatures:
+                        self.log_terminal(
+                            f"Escudo anti-repetición Stark: '{action.summary()}' ya abrió la ventana objetivo en el ciclo previo; evitando duplicado.",
+                            level="status",
+                        )
+                        final_summary = plan.thought or "Ventana solicitada abierta correctamente sin duplicados."
                         finished_task = True
                         break
 
@@ -1413,6 +1658,8 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
                             break
 
                     win_before = get_foreground_window_title()
+                    if is_multi_burst and action.action_type == "uia_click":
+                        action.params["_fast_burst"] = True
                     try:
                         exec_result = self.execute_pyautogui_action(
                             action.action_type,
@@ -1424,6 +1671,7 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
                         )
                         self.log_terminal(f"Ejecutado: {exec_result}", level="success")
                         executed_summaries.append(action.summary())
+                        executed_actions_objs.append(action)
                         last_used_uia = action.action_type in ("uia_click", "uia_write")
                     except PermissionError as pe:
                         sec_msg = str(pe)
@@ -1433,9 +1681,13 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
                         aborted_by_security = True
                         break
 
-                    # Si quedan más acciones en la ráfaga, verificar que no haya cambiado de ventana inesperadamente
+                    # Si quedan más acciones en la ráfaga, cortar si abrimos un menú desplegable o ventana nueva
                     if b_idx < len(plan.actions) - 1:
-                        if action.action_type in ("wait", "open_authorized_app"):
+                        if action.action_type in ("wait", "open_authorized_app") or self._is_window_or_menu_spawner(action):
+                            self.log_terminal(
+                                "Menú o ventana nueva accionada; deteniendo ráfaga para observar las nuevas etiquetas [#ID].",
+                                level="status",
+                            )
                             break
                         self.wait_interruptible(BURST_INTER_STEP_DELAY)
                         win_after_sub = get_foreground_window_title()
@@ -1452,19 +1704,36 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
                 if not executed_summaries:
                     continue
 
-                # 4. Asentamiento breve adaptativo + Delta visual local instantáneo (<3 ms, 0 llamadas HTTP extra)
-                settle_sec = UIA_POST_ACTION_DELAY if last_used_uia else POST_ACTION_DELAY
-                self.wait_interruptible(settle_sec)
-
-                post_capture = self.capture_screen_info()
+                # 4. Estabilización adaptativa + Delta visual local (<3 ms) + Registro anti-duplicados
+                last_act_obj = executed_actions_objs[-1] if executed_actions_objs else None
+                post_capture = self._wait_for_ui_settle(pre_capture, last_act_obj, last_used_uia)
                 delta_pct, delta_desc = SetOfMarksAnnotator.compute_screen_delta(pre_capture.image, post_capture.image)
+                title_changed = post_capture.window_title != pre_capture.window_title
                 title_change = (
                     f"Ventana cambió: '{pre_capture.window_title}' -> '{post_capture.window_title}'"
-                    if post_capture.window_title != pre_capture.window_title
+                    if title_changed
                     else f"Ventana activa: '{post_capture.window_title}'"
                 )
-                last_step_telemetry = f"Ejecutado ({len(executed_summaries)}): {' -> '.join(executed_summaries)} | {delta_desc} | {title_change}"
-                last_verification_failed = delta_pct < 0.03 and post_capture.window_title == pre_capture.window_title
+
+                # Registrar cualquier apertura de ventana/pestaña que ya surtió efecto visual real
+                if title_changed or delta_pct >= 2.5:
+                    for ex_a in executed_actions_objs:
+                        sig = self._window_spawn_signature(ex_a)
+                        if sig:
+                            completed_spawn_signatures.add(sig)
+
+                transition_hint = ""
+                if title_changed or delta_pct >= 5.0:
+                    transition_hint = (
+                        " | ✅ TRANSICIÓN VISUAL CONFIRMADA: Si el objetivo del usuario ya está abierto en pantalla, "
+                        "emite 'finish' de inmediato y NO repitas la acción de apertura."
+                    )
+
+                last_step_telemetry = (
+                    f"Ejecutado ({len(executed_summaries)}): {' -> '.join(executed_summaries)} | "
+                    f"{delta_desc} | {title_change}{transition_hint}"
+                )
+                last_verification_failed = delta_pct < 0.03 and not title_changed
                 last_failure_reason = (
                     "La pantalla permaneció casi idéntica (0.00% cambio); verifica si el campo o botón requería otro #ID o Enter."
                     if last_verification_failed
@@ -1496,10 +1765,16 @@ La captura adjunta incluye etiquetas numeradas Set-of-Marks `[#ID]` directamente
         finally:
             self.click_hud.hide_immediately()
             self.is_running = False
+            self._checkout_authorized = False
             self.history = action_history
             self._print_finish_summary(final_summary, self.kill_switch_triggered, had_error, action_history)
 
-            if on_finish_callback:
+            if paused_for_checkout and checkout_payload and on_checkout_pause_callback:
+                try:
+                    on_checkout_pause_callback(checkout_payload)
+                except Exception as cb_err:
+                    logger.error(f"Error in on_checkout_pause_callback: {cb_err}")
+            elif on_finish_callback:
                 try:
                     on_finish_callback(final_summary, self.kill_switch_triggered)
                 except Exception as cb_err:

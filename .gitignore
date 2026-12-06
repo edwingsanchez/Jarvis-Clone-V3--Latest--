@@ -5,6 +5,7 @@ memory.json
 schedules.json
 protocols.json
 chat_history.json
+payment_vault.bin
 
 # Python caches and artifacts
 __pycache__/
